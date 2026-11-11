@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <link rel="icon" href="data:," />
+  <title>Keys After Midnight</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --ink: #1b1f2d;
+      --muted: #626879;
+      --panel: rgba(244, 238, 225, .93);
+      --panel-strong: #f5efe3;
+      --line: rgba(27, 31, 45, .16);
+      --accent: #a64b34;
+      --accent-ink: #fff8ed;
+      --shadow: rgba(39, 27, 28, .22);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: #f1e9db;
+        --muted: #aaa6a8;
+        --panel: rgba(24, 27, 39, .92);
+        --panel-strong: #1b1e2a;
+        --line: rgba(241, 233, 219, .16);
+        --accent: #df8b5d;
+        --accent-ink: #21130f;
+        --shadow: rgba(0, 0, 0, .42);
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #0a0c16; }
+    body {
+      font-family: "Avenir Next", Avenir, "Segoe UI", sans-serif;
+      color: var(--ink);
+      overscroll-behavior: none;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+    .grain {
+      position: fixed; inset: 0; pointer-events: none; opacity: .09; mix-blend-mode: soft-light;
+      background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 120 120' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.55'/%3E%3C/svg%3E");
+    }
+    .top-note {
+      position: fixed; top: max(18px, env(safe-area-inset-top)); left: clamp(18px, 4vw, 52px);
+      max-width: min(470px, calc(100vw - 36px)); color: #f4ebdf; text-shadow: 0 2px 16px rgba(0,0,0,.62);
+      pointer-events: none;
+    }
+    .time { margin: 0 0 7px; font: 600 11px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .14em; opacity: .68; }
+    .thought { margin: 0; font-family: Georgia, "Times New Roman", serif; font-size: clamp(20px, 2.8vw, 32px); font-weight: 400; line-height: 1.15; }
+    .thought span { display: block; font-size: .58em; margin-top: 7px; font-style: italic; opacity: .72; }
+    .controls {
+      position: fixed; left: 50%; bottom: max(18px, env(safe-area-inset-bottom)); transform: translateX(-50%);
+      display: flex; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 24px);
+      padding: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+      box-shadow: 0 12px 35px var(--shadow); border-radius: 16px;
+    }
+    button {
+      appearance: none; border: 0; color: inherit; background: transparent; min-height: 42px; padding: 0 14px;
+      border-radius: 10px; font: 650 13px/1 "Avenir Next", Avenir, "Segoe UI", sans-serif; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 8px; white-space: nowrap;
+    }
+    button:hover { background: color-mix(in srgb, var(--panel-strong) 72%, var(--ink) 8%); }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
+    .glyph { width: 17px; height: 17px; display: block; }
+    .divider { width: 1px; height: 24px; background: var(--line); }
+    .hint {
+      position: fixed; right: clamp(18px, 3vw, 38px); top: max(22px, env(safe-area-inset-top));
+      color: #f4ebdf; font: 500 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+      opacity: .56; text-align: right; pointer-events: none;
+    }
+    .toast {
+      position: fixed; left: 50%; bottom: 86px; transform: translate(-50%, 8px); opacity: 0;
+      background: var(--panel-strong); border: 1px solid var(--line); color: var(--ink); padding: 9px 13px;
+      border-radius: 9px; font-size: 12px; box-shadow: 0 8px 22px var(--shadow); pointer-events: none;
+      transition: opacity .2s ease, transform .2s ease;
+    }
+    .toast.show { opacity: 1; transform: translate(-50%, 0); }
+    .fallback {
+      position: fixed; inset: 0; display: none; place-items: center; padding: 30px; background: #101423; color: #f4ebdf;
+      text-align: center; font: 18px/1.5 Georgia, serif;
+    }
+    @media (max-width: 620px) {
+      .hint { display: none; }
+      .top-note { top: max(16px, env(safe-area-inset-top)); }
+      .thought { font-size: 22px; }
+      .controls { width: calc(100vw - 24px); justify-content: space-between; border-radius: 14px; }
+      button { flex: 1; justify-content: center; padding: 0 8px; font-size: 12px; }
+      .divider { display: none; }
+    }
+    @media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
+  </style>
+</head>
+<body>
+  <canvas id="room" aria-label="An interactive three-dimensional room at night with an upright piano, candles, and a moonlit window. The piano keys can be played."></canvas>
+  <div class="grain" aria-hidden="true"></div>
+
+  <section class="top-note" aria-label="Night note">
+    <p class="time">11:47 PM · THE HOUSE IS ASLEEP</p>
+    <p class="thought">The piano is the only one still awake.<span>Play it softly. Nobody is listening — that's the point.</span></p>
+  </section>
+
+  <div class="hint" aria-hidden="true">drag to look around<br>tap the keys to play<br>A–K on a keyboard</div>
+
+  <nav class="controls" aria-label="Room controls">
+    <button id="tune" type="button" aria-label="Play a little tune">
+      <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 18V6l11-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="15" r="2.5"/></svg>
+      <span>Play a tune</span>
+    </button>
+    <div class="divider" aria-hidden="true"></div>
+    <button id="candles" type="button" aria-pressed="true" aria-label="Blow out the candles">
+      <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3c1.2 2.4-.6 3.6-1.6 5-.7 1-.9 2.4.1 3.4.8.8 2.2.7 3-.1.9-1 1-2.3.5-3.6C15.5 5 13.5 4 12 3Z"/><path d="M9 21h6M10 17.5h4"/></svg>
+      <span>Candles</span>
+    </button>
+    <div class="divider" aria-hidden="true"></div>
+    <button id="reset" type="button" aria-label="Reset the view">
+      <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.3-5.7L4 8.6"/><path d="M4 4v4.6h4.6"/></svg>
+      <span>Center</span>
+    </button>
+  </nav>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div class="fallback" id="fallback">The 3D room didn’t finish loading.</div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script>
+  (function () {
+    'use strict';
+    const canvas = document.getElementById('room');
+    const fallback = document.getElementById('fallback');
+    const tuneButton = document.getElementById('tune');
+    const candlesButton = document.getElementById('candles');
+    const resetButton = document.getElementById('reset');
+    const toast = document.getElementById('toast');
+    const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!window.THREE) { fallback.style.display = 'grid'; return; }
+
+    let renderer;
+    try {
+      renderer = new THREE.WebGLRenderer({canvas: canvas, antialias: false, alpha: false, powerPreference: 'high-performance'});
+    } catch (error) {
+      fallback.textContent = 'This little room needs WebGL to open.';
+      fallback.style.display = 'grid'; return;
+    }
+    renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 1.25));
+    renderer.setSize(innerWidth, innerHeight, false);
+    renderer.shadowMap.enabled = false;
+    if ('outputColorSpace' in renderer && THREE.SRGBColorSpace) renderer.outputColorSpace = THREE.SRGBColorSpace;
+    else renderer.outputEncoding = THREE.sRGBEncoding;
+    renderer.toneMapping = THREE.NoToneMapping;
+    renderer.setClearColor(0x0a0c16, 1);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x0a0c16, 0.02);
+    const camera = new THREE.PerspectiveCamera(43, innerWidth / innerHeight, 0.1, 60);
+    const target = new THREE.Vector3(0, 2.2, -0.4);
+    let yaw = 0, pitch = 0.02, distance = innerWidth < 650 ? 15.5 : 11.8;
+    // Gallery parallax: answer the gallery's camera broadcasts with a gentle
+    // additive look-offset so the diorama feels alive on the wall.
+    let parYaw = 0, parPitch = 0, parYawT = 0, parPitchT = 0, parActive = false;
+    addEventListener('message', function (e) {
+      const d = e && e.data;
+      if (!d || d.type !== 'GALLERY_CAMERA_PARALLAX') return;
+      parActive = true;
+      parYawT = Math.max(-0.3, Math.min(0.3, (d.normX || 0) * 0.35));
+      parPitchT = Math.max(-0.18, Math.min(0.18, -(d.normY || 0) * 0.22));
+    }, {passive: true});
+    let targetYaw = yaw, targetPitch = pitch, targetDistance = distance;
+    let dragging = false, dragMoved = 0, lastX = 0, lastY = 0, toastTimer = null;
+    let candlesOn = true, tunePlaying = false;
+
+    function mat(color, opts) {
+      return new THREE.MeshLambertMaterial(Object.assign({color: color}, opts || {}));
+    }
+    function mesh(geometry, material, x, y, z, cast, receive) {
+      const m = new THREE.Mesh(geometry, material);
+      m.position.set(x || 0, y || 0, z || 0);
+      m.castShadow = cast !== false; m.receiveShadow = receive !== false;
+      scene.add(m); return m;
+    }
+    function box(w, h, d, material, x, y, z, cast, receive) {
+      return mesh(new THREE.BoxGeometry(w, h, d), material, x, y, z, cast, receive);
+    }
+    function cylinder(rt, rb, h, segments, material, x, y, z) {
+      return mesh(new THREE.CylinderGeometry(rt, rb, h, segments), material, x, y, z);
+    }
+    function sphere(r, material, x, y, z, sx, sy, sz) {
+      const m = mesh(new THREE.SphereGeometry(r, 28, 18), material, x, y, z);
+      m.scale.set(sx || 1, sy || 1, sz || 1); return m;
+    }
+
+    const woodDark = mat(0x2a1c16), wood = mat(0x3d2718), woodLight = mat(0x5a3a24);
+    const wallMat = mat(0x2b3044), sideWallMat = mat(0x1c1f2e), floorMat = mat(0x20171a);
+    const ivory = mat(0xe9e2cf), ebony = mat(0x141118), brass = mat(0x9a7a3a);
+    const paperMat = mat(0xe4d8bf), curtainMat = mat(0x4a3a4e);
+
+    // Open-front room shell.
+    box(12.4, .22, 8.5, floorMat, 0, -.11, 0, false, true);
+    box(12.4, 7.6, .22, wallMat, 0, 3.69, -4.12, false, true);
+    box(.22, 7.6, 8.5, sideWallMat, -6.1, 3.69, 0, false, true);
+    box(.22, 7.6, 8.5, sideWallMat, 6.1, 3.69, 0, false, true);
+    for (let i = -5; i <= 5; i++) box(.018, .018, 8.2, wood, i * 1.08, .015, 0, false, true);
+
+    // Rug.
+    const rug = box(6.4, .04, 3.4, mat(0x3a2c33), .2, .045, 1.6, false, true);
+    rug.rotation.y = .02;
+    for (let i = -4; i <= 4; i++) box(.015, .025, 3.15, mat(0x6b4a48), .2 + i * .66, .075, 1.6, false, true);
+
+    // Window: night sky, moon, stars, a bare branch.
+    box(4.6, 4.1, .08, new THREE.MeshBasicMaterial({color: 0x101c30}), -3.4, 4.5, -3.98, false, false);
+    const moon = mesh(new THREE.CircleGeometry(.44, 48), new THREE.MeshBasicMaterial({color: 0xf4e6b2}), -4.15, 5.6, -3.83, false, false);
+    mesh(new THREE.CircleGeometry(.42, 48), new THREE.MeshBasicMaterial({color: 0x101c30}), -3.95, 5.76, -3.8, false, false);
+    const starGeo = new THREE.BufferGeometry();
+    const starPos = [];
+    for (let i = 0; i < 46; i++) starPos.push(-5.6 + ((i * 41) % 97) / 97 * 4.4, 2.7 + ((i * 67 + 11) % 89) / 89 * 3.8, -3.78);
+    starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPos, 3));
+    const stars = new THREE.Points(starGeo, new THREE.PointsMaterial({color: 0xe6edf3, size: .032, transparent: true, opacity: .78})); scene.add(stars);
+    // Bare branch across the lower window.
+    const branchMat = mat(0x0d0f16);
+    const branch = cylinder(.035, .06, 3.4, 8, branchMat, -3.6, 3.0, -3.86);
+    branch.rotation.z = 1.15;
+    const twig1 = cylinder(.02, .035, 1.1, 6, branchMat, -2.75, 3.35, -3.86); twig1.rotation.z = .5;
+    const twig2 = cylinder(.015, .03, .8, 6, branchMat, -4.35, 3.2, -3.86); twig2.rotation.z = -.7;
+    const frameMat = mat(0x242634);
+    box(4.98, .18, .22, frameMat, -3.4, 2.42, -3.74); box(4.98, .18, .22, frameMat, -3.4, 6.58, -3.74);
+    box(.18, 4.35, .22, frameMat, -5.89, 4.5, -3.74); box(.18, 4.35, .22, frameMat, -.91, 4.5, -3.74);
+    box(.13, 4.16, .24, frameMat, -3.4, 4.5, -3.7); box(4.8, .13, .24, frameMat, -3.4, 4.5, -3.7);
+    box(4.78, 4.1, .03, new THREE.MeshPhongMaterial({color: 0x9ab4c7, transparent: true, opacity: .08, roughness: .16}), -3.4, 4.5, -3.63, false, false);
+    // Curtains.
+    const lc = box(.7, 4.5, .4, curtainMat, -6.05, 4.3, -3.24); lc.rotation.z = -.03;
+    const rc = box(.7, 4.5, .4, curtainMat, -.75, 4.3, -3.24); rc.rotation.z = .03;
+
+    // Bookshelf on the right wall.
+    box(2.15, 4.55, .62, woodDark, 4.65, 2.36, -3.34);
+    box(1.92, 4.28, .66, wood, 4.65, 2.38, -3.0);
+    for (let s = 0; s < 4; s++) box(1.95, .11, .74, woodDark, 4.65, .58 + s * 1.04, -2.89);
+    const bookColors = [0x844638, 0xb47a42, 0x596b78, 0x7f7660, 0x415b59, 0x925969];
+    for (let s = 0; s < 4; s++) {
+      let x = 3.88;
+      for (let b = 0; b < 8; b++) {
+        const w = .13 + ((b * 7 + s * 3) % 6) * .025, h = .55 + ((b * 11 + s * 5) % 8) * .035;
+        box(w, h, .52, mat(bookColors[(b + s) % bookColors.length]), x, .68 + s * 1.04 + h / 2, -2.55);
+        x += w + .065;
+      }
+    }
+
+    // ---- The upright piano ----
+    const PX = 0.4, PZ = -2.2; // piano centre
+    box(4.6, 3.4, 1.15, woodDark, PX, 1.7, PZ);            // body
+    box(4.75, .16, 1.3, wood, PX, 3.48, PZ);               // top lid
+    box(4.6, .5, .12, woodLight, PX, 3.05, PZ + .6);       // fallboard trim
+    box(4.6, 1.15, .1, wood, PX, 1.05, PZ + .6);           // lower panel
+    box(.18, 3.4, 1.15, woodLight, PX - 2.39, 1.7, PZ);     // side trim
+    box(.18, 3.4, 1.15, woodLight, PX + 2.39, 1.7, PZ);
+    box(.22, .9, .22, woodDark, PX - 2.1, .45, PZ + .45);  // legs
+    box(.22, .9, .22, woodDark, PX + 2.1, .45, PZ + .45);
+    box(.22, .9, .22, woodDark, PX - 2.1, .45, PZ - .45);
+    box(.22, .9, .22, woodDark, PX + 2.1, .45, PZ - .45);
+    // Music stand + sheet music.
+    const stand = box(1.7, 1.05, .07, wood, PX, 3.95, PZ + .18); stand.rotation.x = -.22;
+    const sheetL = box(.72, .92, .02, paperMat, PX - .38, 3.98, PZ + .24); sheetL.rotation.x = -.22;
+    const sheetR = box(.72, .92, .02, paperMat, PX + .38, 3.98, PZ + .24); sheetR.rotation.x = -.22;
+    for (let r = 0; r < 5; r++) {
+      box(.5, .014, .012, new THREE.MeshBasicMaterial({color: 0x4a4238}), PX - .38, 4.28 - r * .16, PZ + .26, false, false);
+      box(.5, .014, .012, new THREE.MeshBasicMaterial({color: 0x4a4238}), PX + .38, 4.28 - r * .16, PZ + .26, false, false);
+    }
+    // Candles on the piano top.
+    const candleMat = mat(0xe8dcc0), flameMat = new THREE.MeshBasicMaterial({color: 0xffc46b});
+    const flames = [];
+    [[PX - 1.7, PZ - .1], [PX + 1.75, PZ - .12]].forEach(function (c) {
+      cylinder(.09, .11, .5, 16, candleMat, c[0], 3.82, c[1]);
+      const f = sphere(.055, flameMat, c[0], 4.16, c[1], 1, 1.6, 1);
+      flames.push(f);
+    });
+    const candleLight = new THREE.PointLight(0xffb45e, 26, 8, 1.6);
+    candleLight.position.set(PX, 4.3, PZ + .6); scene.add(candleLight);
+    // Bench.
+    box(2.6, .22, .95, wood, PX, .78, PZ + 2.15);
+    box(.16, .68, .16, woodDark, PX - 1.15, .4, PZ + 2.15);
+    box(.16, .68, .16, woodDark, PX + 1.15, .4, PZ + 2.15);
+    box(2.5, .1, .85, mat(0x5b3d35), PX, .94, PZ + 2.15);
+    // Mug of tea on the floor by the bench.
+    const mug = cylinder(.24, .22, .5, 32, mat(0x7a4a3a), PX + 1.9, .27, PZ + 2.3);
+    const handle = mesh(new THREE.TorusGeometry(.2, .05, 10, 24, Math.PI * 1.55), mat(0x7a4a3a), PX + 2.14, .28, PZ + 2.3);
+    handle.rotation.y = Math.PI / 2; handle.rotation.z = .18;
+
+    // ---- Playable keys ----
+    // One octave + top C: C4..C5. White keys along the front, black keys set back.
+    const NOTES = [
+      {name: 'C4', midi: 60, white: true,  key: 'a'}, {name: 'C#4', midi: 61, white: false, key: 'w'},
+      {name: 'D4', midi: 62, white: true,  key: 's'}, {name: 'D#4', midi: 63, white: false, key: 'e'},
+      {name: 'E4', midi: 64, white: true,  key: 'd'},
+      {name: 'F4', midi: 65, white: true,  key: 'f'}, {name: 'F#4', midi: 66, white: false, key: 't'},
+      {name: 'G4', midi: 67, white: true,  key: 'g'}, {name: 'G#4', midi: 68, white: false, key: 'y'},
+      {name: 'A4', midi: 69, white: true,  key: 'h'}, {name: 'A#4', midi: 70, white: false, key: 'u'},
+      {name: 'B4', midi: 71, white: true,  key: 'j'},
+      {name: 'C5', midi: 72, white: true,  key: 'k'}
+    ];
+    const KEY_Y = 2.62, KEY_Z = PZ + .62;
+    const WHITE_W = .52, WHITE_D = .78, BLACK_W = .3, BLACK_D = .48;
+    const keyMeshes = [];
+    let whiteIndex = 0;
+    NOTES.forEach(function (n) {
+      let m;
+      if (n.white) {
+        const x = PX - 1.82 + whiteIndex * WHITE_W;
+        m = box(WHITE_W - .03, .14, WHITE_D, ivory, x, KEY_Y, KEY_Z);
+        m.userData = {note: n, baseY: KEY_Y, x: x, z: KEY_Z};
+        whiteIndex++;
+      } else {
+        const x = PX - 1.82 + whiteIndex * WHITE_W - WHITE_W / 2;
+        m = box(BLACK_W, .2, BLACK_D, ebony, x, KEY_Y + .05, KEY_Z - .14);
+        m.userData = {note: n, baseY: KEY_Y + .05, x: x, z: KEY_Z - .14};
+      }
+      keyMeshes.push(m);
+    });
+
+    // Lighting.
+    const hemi = new THREE.HemisphereLight(0x5a6f96, 0x1b1011, .9); scene.add(hemi);
+    const moonLight = new THREE.DirectionalLight(0x9cb8d6, 1.6); moonLight.position.set(-4, 7, -2.5); scene.add(moonLight);
+
+    function positionCamera() {
+      const ey = yaw + (parActive ? parYaw : 0), ep = pitch + (parActive ? parPitch : 0);
+      camera.position.set(Math.sin(ey) * distance, target.y + Math.sin(ep) * distance + .9, Math.cos(ey) * distance - .05);
+      camera.position.x += .3;
+      camera.lookAt(target);
+    }
+    positionCamera();
+
+    function resize() {
+      renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 1.25));
+      renderer.setSize(innerWidth, innerHeight, false);
+      camera.aspect = innerWidth / innerHeight;
+      camera.fov = innerWidth < 650 ? 48 : 43;
+      camera.updateProjectionMatrix();
+      if (!dragging && Math.abs(targetYaw) < .01 && Math.abs(targetPitch - .02) < .01) {
+        targetDistance = innerWidth < 650 ? 15.5 : 11.8;
+      }
+    }
+    addEventListener('resize', resize, {passive: true});
+
+    // ---- Audio: soft felt-piano-ish voice ----
+    let audioCtx = null, masterGain = null;
+    function ensureAudio() {
+      if (audioCtx) { if (audioCtx.state === 'suspended') audioCtx.resume(); return true; }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return false;
+      audioCtx = new AC();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = .5;
+      masterGain.connect(audioCtx.destination);
+      return true;
+    }
+    function freqOf(midi) { return 440 * Math.pow(2, (midi - 69) / 12); }
+    function playNote(midi, dur, when) {
+      if (!ensureAudio()) return;
+      const t0 = (when !== undefined) ? when : audioCtx.currentTime;
+      const f = freqOf(midi);
+      const osc = audioCtx.createOscillator(), osc2 = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'triangle'; osc.frequency.value = f;
+      osc2.type = 'sine'; osc2.frequency.value = f * 2; // gentle overtone
+      const g2 = audioCtx.createGain(); g2.gain.value = .25;
+      osc.connect(g); osc2.connect(g2); g2.connect(g); g.connect(masterGain);
+      g.gain.setValueAtTime(0, t0);
+      g.gain.linearRampToValueAtTime(.55, t0 + .012);
+      g.gain.exponentialRampToValueAtTime(.0001, t0 + (dur || 1.6));
+      osc.start(t0); osc2.start(t0);
+      osc.stop(t0 + (dur || 1.6) + .05); osc2.stop(t0 + (dur || 1.6) + .05);
+    }
+    function pressKey(m) {
+      const ud = m.userData;
+      m.position.y = ud.baseY - .07;
+      setTimeout(function () { m.position.y = ud.baseY; }, 160);
+      playNote(ud.note.midi, 1.8);
+      showToast(ud.note.name);
+    }
+    function noteByKey(ch) {
+      for (let i = 0; i < NOTES.length; i++) if (NOTES[i].key === ch) return NOTES[i];
+      return null;
+    }
+
+    // An original little lullaby, written for this room — no borrowed melody.
+    const TUNE = [
+      [72, .5], [69, .5], [67, .5], [64, 1.0],
+      [65, .5], [67, .5], [69, 1.0], [67, .5],
+      [64, .5], [62, .5], [60, 1.5], [0, .5],
+      [67, .5], [69, .5], [72, 1.0], [71, .5],
+      [69, .5], [67, 1.0], [64, 2.0], [0, .5]
+    ];
+    function playTune() {
+      if (!ensureAudio()) { showToast('Sound is not available here.'); return; }
+      if (tunePlaying) return;
+      tunePlaying = true;
+      tuneButton.setAttribute('aria-pressed', 'true');
+      let t = audioCtx.currentTime + .08;
+      const step = .42;
+      TUNE.forEach(function (n) {
+        if (n[0] > 0) {
+          playNote(n[0], n[1] * step * 2.2, t);
+          const km = keyMeshes.filter(function (k) { return k.userData.note.midi === n[0]; })[0];
+          if (km) setTimeout(function () { pressKeyVisual(km); }, (t - audioCtx.currentTime) * 1000);
+        }
+        t += n[1] * step;
+      });
+      const total = (t - audioCtx.currentTime) * 1000;
+      setTimeout(function () {
+        tunePlaying = false;
+        tuneButton.setAttribute('aria-pressed', 'false');
+        showToast('The room keeps the tune for a while.');
+      }, total + 300);
+    }
+    function pressKeyVisual(m) {
+      const ud = m.userData;
+      m.position.y = ud.baseY - .07;
+      setTimeout(function () { m.position.y = ud.baseY; }, 160);
+    }
+
+    // Picking: tap a key to play it; drag (moved > 6px) orbits instead.
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+    function pickKey(e) {
+      pointer.x = (e.clientX / innerWidth) * 2 - 1;
+      pointer.y = -(e.clientY / innerHeight) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(keyMeshes, false);
+      return hits.length ? hits[0].object : null;
+    }
+    canvas.addEventListener('pointerdown', function (e) {
+      dragging = true; dragMoved = 0; lastX = e.clientX; lastY = e.clientY;
+      canvas.setPointerCapture(e.pointerId);
+    });
+    canvas.addEventListener('pointermove', function (e) {
+      if (!dragging) return;
+      const dx = e.clientX - lastX, dy = e.clientY - lastY;
+      dragMoved += Math.abs(dx) + Math.abs(dy);
+      targetYaw = Math.max(-.58, Math.min(.58, targetYaw - dx * .005));
+      targetPitch = Math.max(-.10, Math.min(.28, targetPitch + dy * .004));
+      lastX = e.clientX; lastY = e.clientY;
+    });
+    canvas.addEventListener('pointerup', function (e) {
+      dragging = false;
+      if (dragMoved < 6) {
+        const k = pickKey(e);
+        if (k) pressKey(k);
+      }
+    });
+    canvas.addEventListener('pointercancel', function () { dragging = false; });
+    canvas.addEventListener('wheel', function (e) {
+      e.preventDefault();
+      targetDistance = Math.max(9.5, Math.min(innerWidth < 650 ? 19 : 15.5, targetDistance + e.deltaY * .008));
+    }, {passive: false});
+
+    function showToast(message) {
+      toast.textContent = message; toast.classList.add('show');
+      clearTimeout(toastTimer); toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 1800);
+    }
+    tuneButton.addEventListener('click', playTune);
+    candlesButton.addEventListener('click', function () {
+      candlesOn = !candlesOn;
+      candleLight.visible = candlesOn;
+      flames.forEach(function (f) { f.visible = candlesOn; });
+      candlesButton.setAttribute('aria-pressed', String(candlesOn));
+      candlesButton.setAttribute('aria-label', candlesOn ? 'Blow out the candles' : 'Light the candles');
+      showToast(candlesOn ? 'Two small flames.' : 'Moonlight only.');
+    });
+    resetButton.addEventListener('click', function () {
+      targetYaw = 0; targetPitch = .02; targetDistance = innerWidth < 650 ? 15.5 : 11.8;
+      showToast('Back to the piano.');
+    });
+    addEventListener('keydown', function (e) {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const ch = (e.key || '').toLowerCase();
+      const n = noteByKey(ch);
+      if (n) {
+        const km = keyMeshes.filter(function (k) { return k.userData.note.midi === n.midi; })[0];
+        if (km) pressKey(km);
+        return;
+      }
+      if (e.key === 'ArrowLeft') targetYaw = Math.min(.58, targetYaw + .06);
+      if (e.key === 'ArrowRight') targetYaw = Math.max(-.58, targetYaw - .06);
+      if (e.key === 'ArrowUp') targetPitch = Math.min(.28, targetPitch + .05);
+      if (e.key === 'ArrowDown') targetPitch = Math.max(-.10, targetPitch - .05);
+      if (e.key === '+' || e.key === '=') targetDistance = Math.max(9.5, targetDistance - .5);
+      if (e.key === '-') targetDistance = Math.min(15.5, targetDistance + .5);
+    });
+
+    const clock = new THREE.Clock();
+    function animate() {
+      const t = clock.getElapsedTime();
+      yaw += (targetYaw - yaw) * .075; pitch += (targetPitch - pitch) * .075; distance += (targetDistance - distance) * .075;
+      parYaw += (parYawT - parYaw) * .06; parPitch += (parPitchT - parPitch) * .06; positionCamera();
+      if (!reduceMotion) {
+        stars.material.opacity = .68 + Math.sin(t * .65) * .08;
+        if (candlesOn) {
+          candleLight.intensity = 24 + Math.sin(t * 9.3) * 2.2 + Math.sin(t * 23.7) * 1.4;
+          flames.forEach(function (f, i) {
+            f.scale.set(1 + Math.sin(t * 11 + i * 2.4) * .12, 1.6 + Math.sin(t * 13 + i) * .18, 1);
+          });
+        }
+      }
+      renderer.render(scene, camera); requestAnimationFrame(animate);
+    }
+    animate();
+  })();
+  </script>
+</body>
+</html>
