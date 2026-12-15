@@ -1264,17 +1264,11 @@ async function waitForReplay(session) {
 // Store the confirmed baseline and local manuscripts in a single transaction.
 // Losing either side independently could turn an interrupted pull into deletes.
 async function checkpoint(session) {
-  const database = await getIndexedDBInstance();
-  checkCloud(session);
-  if (!database) throw new Error('IndexedDB unavailable. Cannot record sync progress.');
-  await new Promise((resolve, reject) => {
-    const tx = database.transaction(IDB_STORE_DOCUMENTS, 'readwrite');
-    const store = tx.objectStore(IDB_STORE_DOCUMENTS);
+  await idbTransaction('readwrite', store => {
+    checkCloud(session);
     for (const [name, value] of [['typewriter_books', state.books], ['firestore_baseline', session.base]]) {
       store.put({ key: getStorageKey(name), value, schemaVersion: CURRENT_SCHEMA_VERSION, updatedAt: Date.now() });
     }
-    tx.oncomplete = resolve;
-    tx.onabort = () => reject(tx.error || new Error('Could not save sync progress'));
   });
 }
 
@@ -4113,7 +4107,6 @@ function initStationAdminPage() {
 const CURRENT_SCHEMA_VERSION = "1.3";
 const CURRENT_SETTINGS_VERSION = "1.3";
 const IDB_DATABASE_NAME = 'NoteToSelf_DB';
-const IDB_DATABASE_VERSION = 1;
 const IDB_STORE_DOCUMENTS = 'documents_store';
 
 // Safe localStorage abstraction with QuotaExceededError handling
@@ -4186,20 +4179,32 @@ let idbInstancePromise = null;
 
 function getIndexedDBInstance() {
   if (idbInstancePromise) return idbInstancePromise;
-  idbInstancePromise = new Promise((resolve) => {
+  const opening = new Promise((resolve) => {
     if (typeof window === 'undefined' || !window.indexedDB) {
       console.warn('[IndexedDB] IndexedDB is not supported in this runtime environment.');
       return resolve(null);
     }
     try {
-      const req = window.indexedDB.open(IDB_DATABASE_NAME, IDB_DATABASE_VERSION);
+      // Open the installed version (1 on first use), including after another
+      // tab upgrades it. Pinning version 1 would make subsequent opens fail.
+      const req = window.indexedDB.open(IDB_DATABASE_NAME);
       req.onupgradeneeded = (e) => {
         const db = e.target.result;
         if (!db.objectStoreNames.contains(IDB_STORE_DOCUMENTS)) {
           db.createObjectStore(IDB_STORE_DOCUMENTS, { keyPath: 'key' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const database = req.result;
+        // A blocked request can eventually succeed after its caller gave up.
+        if (idbInstancePromise !== opening) return database.close();
+        database.onclose = () => invalidateIDBConnection(opening);
+        database.onversionchange = () => {
+          invalidateIDBConnection(opening);
+          database.close();
+        };
+        resolve(database);
+      };
       req.onerror = (e) => {
         console.warn('[IndexedDB] Database open error:', req.error || e);
         resolve(null);
@@ -4213,34 +4218,52 @@ function getIndexedDBInstance() {
       resolve(null);
     }
   });
-  return idbInstancePromise;
+  idbInstancePromise = opening;
+  opening.then(database => {
+    if (!database) invalidateIDBConnection(opening);
+  });
+  return opening;
+}
+
+function invalidateIDBConnection(connection) {
+  // Late close events and simultaneous callers must leave a newer open alone.
+  if (idbInstancePromise === connection) idbInstancePromise = null;
+}
+
+async function idbTransaction(mode, work, retry = true) {
+  const connection = getIndexedDBInstance();
+  const database = await connection;
+  if (!database) throw new Error('IndexedDB unavailable. Cannot record sync progress.');
+  let tx;
+  try {
+    tx = database.transaction(IDB_STORE_DOCUMENTS, mode);
+  } catch (error) {
+    // Explicit close() doesn't fire onclose. Retry only failure to START the
+    // transaction, never an operation that may already have written data.
+    if (error.name !== 'InvalidStateError') throw error;
+    invalidateIDBConnection(connection);
+    database.close();
+    if (retry) return idbTransaction(mode, work, false);
+    throw error;
+  }
+  return new Promise((resolve, reject) => {
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+    try {
+      const request = work(tx.objectStore(IDB_STORE_DOCUMENTS));
+      tx.oncomplete = () => resolve(request?.result);
+    } catch (error) {
+      // A synchronous error during the second checkpoint put must also
+      // roll back the first put.
+      tx.abort();
+      reject(error);
+    }
+  });
 }
 
 async function idbGet(key, fallback = null) {
   try {
-    const db = await getIndexedDBInstance();
-    if (!db) return fallback;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(IDB_STORE_DOCUMENTS, 'readonly');
-        const store = tx.objectStore(IDB_STORE_DOCUMENTS);
-        const req = store.get(key);
-        req.onsuccess = () => {
-          if (req.result && req.result.value !== undefined) {
-            resolve(req.result.value);
-          } else {
-            resolve(fallback);
-          }
-        };
-        req.onerror = () => {
-          console.warn(`[IndexedDB] Get error for key "${key}":`, req.error);
-          resolve(fallback);
-        };
-      } catch (txErr) {
-        console.warn(`[IndexedDB] Transaction error on get("${key}"):`, txErr);
-        resolve(fallback);
-      }
-    });
+    const record = await idbTransaction('readonly', store => store.get(key));
+    return record?.value === undefined ? fallback : record.value;
   } catch (err) {
     console.warn(`[IndexedDB] idbGet failed for "${key}":`, err);
     return fallback;
@@ -4249,30 +4272,10 @@ async function idbGet(key, fallback = null) {
 
 async function idbSet(key, value, extra = {}) {
   try {
-    const db = await getIndexedDBInstance();
-    if (!db) return false;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(IDB_STORE_DOCUMENTS, 'readwrite');
-        const store = tx.objectStore(IDB_STORE_DOCUMENTS);
-        const record = {
-          key: key,
-          value: value,
-          updatedAt: Date.now(),
-          schemaVersion: CURRENT_SCHEMA_VERSION,
-          ...extra
-        };
-        const req = store.put(record);
-        req.onsuccess = () => resolve(true);
-        req.onerror = () => {
-          console.warn(`[IndexedDB] Put error for key "${key}":`, req.error);
-          resolve(false);
-        };
-      } catch (txErr) {
-        console.warn(`[IndexedDB] Transaction error on set("${key}"):`, txErr);
-        resolve(false);
-      }
-    });
+    await idbTransaction('readwrite', store => store.put({
+      key, value, updatedAt: Date.now(), schemaVersion: CURRENT_SCHEMA_VERSION, ...extra
+    }));
+    return true;
   } catch (err) {
     console.warn(`[IndexedDB] idbSet failed for "${key}":`, err);
     return false;
@@ -4281,20 +4284,10 @@ async function idbSet(key, value, extra = {}) {
 
 async function idbRemove(key) {
   try {
-    const db = await getIndexedDBInstance();
-    if (!db) return false;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(IDB_STORE_DOCUMENTS, 'readwrite');
-        const store = tx.objectStore(IDB_STORE_DOCUMENTS);
-        const req = store.delete(key);
-        req.onsuccess = () => resolve(true);
-        req.onerror = () => resolve(false);
-      } catch (txErr) {
-        resolve(false);
-      }
-    });
+    await idbTransaction('readwrite', store => store.delete(key));
+    return true;
   } catch (err) {
+    console.warn(`[IndexedDB] idbRemove failed for "${key}":`, err);
     return false;
   }
 }

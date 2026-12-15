@@ -725,6 +725,81 @@ async function stationEmpty() {
   console.log('PASS zero-page publish, empty reader, reload and explicit unpublish');
 }
 
+async function idbRecovery() {
+  const uid = 'reopen';
+  const writer = await device(uid, { books: [makeBook('local', 1)] });
+  await ready(writer, 1);
+  await writer.waitForFunction(() => localStorage.getItem(getStorageKey('typewriter_last_cloud_backup_time')));
+  // Explicit close() does not dispatch a close event. Each caller must handle a
+  // cached handle that starts throwing between acquisition and transaction().
+  const result = await writer.evaluate(async () => {
+    const books = getStorageKey('typewriter_books');
+    const close = async () => (await getIndexedDBInstance()).close();
+    const page = getActiveBook().pages[0];
+    page.chunks[0].text = 'saved after close';
+    page.updatedAt++;
+    await close();
+    const saved = await flushIndexedDBSaveSync();
+    await close();
+    const local = await idbGet(books);
+    await idbSet('temporary', true);
+    await close();
+    const removed = await idbRemove('temporary');
+    const gone = await idbGet('temporary', 'missing');
+    await close();
+    await executeFirestoreSync();
+    const status = syncStatusText;
+    const base = await idbGet(getStorageKey('firestore_baseline'));
+    const disk = await idbGet(books);
+    return {
+      saved, local: local?.[0].pages[0].chunks[0].text, removed, gone, status,
+      checkpoint: !!disk && !CloudStore.changed(sanitizeBooksForCloudSync(disk)[0], base?.get('local'))
+    };
+  });
+  assert.deepEqual(result, {
+    saved: true, local: 'saved after close', removed: true, gone: 'missing',
+    status: '☁️ Firestore Synced', checkpoint: true
+  });
+  const remote = await profile(uid).doc('users/reopen/books/local/pages/p0').get();
+  assert.equal(remote.data().chunks[0].text, 'saved after close');
+  assert.deepEqual(writer.pauses, []);
+
+  assert(await writer.evaluate(async () => {
+    const old = await getIndexedDBInstance();
+    old.close();
+    old.dispatchEvent(new Event('close'));
+    const fresh = await getIndexedDBInstance();
+    old.dispatchEvent(new Event('close'));
+    if (fresh === old || await getIndexedDBInstance() !== fresh) return false;
+    // A second client upgrades the database. The app must release its handle.
+    await new Promise((resolve, reject) => {
+      const req = indexedDB.open(fresh.name, fresh.version + 1);
+      req.onblocked = () => reject(new Error('upgrade blocked by stale connection'));
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => { req.result.close(); resolve(); };
+    });
+    return (await getIndexedDBInstance()).version === fresh.version + 1 &&
+      (await idbGet(getStorageKey('typewriter_books')))[0].pages[0].chunks[0].text === 'saved after close';
+  }));
+  assert.deepEqual(await writer.evaluate(async () => {
+    const original = IDBDatabase.prototype.transaction;
+    let attempts = 0;
+    IDBDatabase.prototype.transaction = function (...args) {
+      if (this.name !== IDB_DATABASE_NAME) return original.apply(this, args);
+      attempts++;
+      throw new DOMException('injected closed connection', 'InvalidStateError');
+    };
+    try {
+      return [await idbSet('fail', 1), attempts];
+    } finally {
+      IDBDatabase.prototype.transaction = original;
+    }
+  }), [false, 2]);
+  assert(await writer.evaluate(() => idbSet('next', true)));
+  await writer.close();
+  console.log('PASS closed IndexedDB handles, atomic checkpoint and sync without reload, version change and retry limit');
+}
+
 async function main() {
   env = await initializeTestEnvironment({
     projectId, firestore: { host, port, rules: fs.readFileSync('firestore.rules', 'utf8') }
@@ -733,7 +808,7 @@ async function main() {
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium' });
   const tests = [
     rules, large, migration, deletion, backups, guards, recovery, stationAdmin,
-    stationPagehide, stationEmpty
+    stationPagehide, stationEmpty, idbRecovery
   ];
   for (const test of tests) {
     if (process.argv.length === 2 || process.argv.includes(test.name)) await test();
