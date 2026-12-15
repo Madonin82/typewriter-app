@@ -805,7 +805,7 @@ function initFirebase() {
         const previousUid = currentUser ? currentUser.uid : null;
         currentUser = user;
         if (previousUid !== (user ? user.uid : null)) {
-          switchStorageNamespace(getUserStorageNamespace(user), Boolean(user && user.isAnonymous));
+          switchStorageNamespace(getUserStorageNamespace(user));
         }
         if (user) {
           if (!requiresEmailVerification(user)) verificationNoticeShown = false;
@@ -817,8 +817,8 @@ function initFirebase() {
             }
           } else {
             subscribeToFirestore(user.uid);
-            reconcileStationPublishState();
           }
+          retryStationWrites();
           if (getAdminRoute()) {
             subscribeToStationAdmin();
           }
@@ -859,7 +859,7 @@ function handleGoogleSignIn() {
         googleAccessToken = result.credential.accessToken;
         setSafeSessionItem('google_drive_access_token', googleAccessToken);
       }
-      showToast(`Welcome, ${result.user.displayName || 'Author'}! Synced with Firestore & Google Drive.`);
+      showToast(`Welcome, ${result.user.displayName || 'Author'}!`);
       renderUserUI();
     }).catch((error) => {
       console.error("Auth error:", error);
@@ -1046,10 +1046,6 @@ function handleSignOut() {
   }
   googleAccessToken = null;
   setSafeSessionItem('google_drive_access_token', null);
-  initialSnapshotReceived = false;
-  hasDeferredPushBeforeInitialSnapshot = false;
-  lastKnownCloudData = null;
-  localClientWriteId = null;
   if (firestoreUnsubscribe) {
     firestoreUnsubscribe();
     firestoreUnsubscribe = null;
@@ -1109,7 +1105,7 @@ function renderUserUI() {
       } else if (currentUser.providerData.some((provider) => provider.providerId === 'password') && !currentUser.emailVerified) {
         DOM.syncStatus.textContent = "✉️ Verify email to enable Firestore";
       } else {
-        DOM.syncStatus.textContent = googleAccessToken ? "☁️ Firestore + Google Drive Active" : "☁️ Firestore Synced";
+        DOM.syncStatus.textContent = syncStatusText;
       }
     }
     if (DOM.guestModeIndicator) DOM.guestModeIndicator.classList.toggle('hidden', !isAnonymousUser());
@@ -1142,320 +1138,492 @@ function renderUserUI() {
   }
 }
 
-let localClientWriteId = null;
-let pendingRemoteSnapshot = null;
+let firestoreSession = null;
 let firestoreSyncTimeout = null;
-let initialSnapshotReceived = false;
-let hasDeferredPushBeforeInitialSnapshot = false;
-let lastKnownCloudData = null;
+let storageHydration = Promise.resolve();
+let syncStatusText = '☁️ Checking Firestore…';
 
-// Returns true if the books array is empty or contains only the auto-created default empty note with no user text
-function isOnlyDefaultFirstNote(books) {
-  if (!books || !Array.isArray(books) || books.length === 0) return true;
-  if (books.length === 1) {
-    const b = books[0];
-    const isDefaultTitle = !b.title || b.title === 'first note' || b.title === 'My First Book';
-    if (!isDefaultTitle) return false;
-    const pages = Array.isArray(b.pages) ? b.pages : [];
-    const hasUserContent = pages.some(p => {
-      if (p.description && p.description.trim()) return true;
-      if (Array.isArray(p.chunks) && p.chunks.some(c => c && c.text && c.text.trim())) return true;
-      return false;
-    });
-    return !hasUserContent;
-  }
-  return false;
+function setSyncStatus(message) {
+  syncStatusText = message;
+  if (DOM.syncStatus) DOM.syncStatus.textContent = message;
 }
 
 function isLocalEmptyOrDefault(books = state.books) {
-  return !books || !Array.isArray(books) || books.length === 0 || isOnlyDefaultFirstNote(books);
+  if (!books?.length) return true;
+  const book = books[0];
+  return books.length === 1 && (!book.title || ['first note', 'My First Book'].includes(book.title)) &&
+    !book.pages?.some(p => p.description?.trim() || p.chunks?.some(c => getChunkText(c).trim()));
 }
 
-// Estimate UTF-8 byte size of JSON stringified object
-function estimatePayloadByteSize(obj) {
-  try {
-    const str = typeof obj === 'string' ? obj : JSON.stringify(obj);
-    return new Blob([str]).size;
-  } catch (e) {
-    return 0;
+function sanitizeBooksForCloudSync(books) {
+  return books.map(book => ({
+    id: book.id,
+    title: book.title || 'Untitled',
+    wordTarget: book.wordTarget || 80000,
+    bestWpm: book.bestWpm || 0,
+    createdAt: book.createdAt || 0,
+    updatedAt: book.updatedAt || 0,
+    lastStationUpdate: book.lastStationUpdate || 0,
+    pages: (book.pages || []).map((page, i) => ({
+      id: page.id,
+      number: page.number ?? i + 1,
+      description: page.description || '',
+      tags: Array.isArray(page.tags) ? page.tags : [],
+      locked: Boolean(page.locked),
+      targetWordCount: page.targetWordCount || 300,
+      createdAt: page.createdAt || 0,
+      updatedAt: page.updatedAt || 0,
+      chunks: (page.chunks || []).map((chunk, index) => ({
+        id: chunk?.id || 'chk_' + index,
+        text: getChunkText(chunk),
+        timestamp: chunk?.timestamp ?? null
+      }))
+    }))
+  }));
+}
+
+// The older local schema normalizer generates timestamps (even for ISO strings).
+// Restore stored values before comparing with a cloud copy or computing hashes.
+function libraryBook(raw, index) {
+  const book = migrateSingleBook(raw, index);
+  // Keep an explicit zero-page book empty despite the legacy placeholder.
+  if (Array.isArray(raw.pages) && !raw.pages.length) book.pages = [];
+  book.createdAt = raw.createdAt || 0;
+  book.updatedAt = raw.updatedAt || 0;
+  book.pages.forEach((page, i) => {
+    const source = raw.pages?.[i];
+    page.createdAt = source?.createdAt || 0;
+    page.updatedAt = source?.updatedAt || 0;
+    page.chunks.forEach((chunk, j) => {
+      const original = source?.chunks?.[j];
+      chunk.timestamp = original?.timestamp ?? null;
+      if (!original?.id) chunk.id = 'chk_' + j;
+    });
+  });
+  return book;
+}
+
+function cloudPointers() {
+  return {
+    settings: { ...state.settings, settingsVersion: CURRENT_SETTINGS_VERSION, schemaVersion: CURRENT_SCHEMA_VERSION },
+    activeBookId: state.activeBookId, currentPageId: state.currentPageId,
+    stationReadPositions: getStationReadPositions()
+  };
+}
+
+function applyRemoteSettings(data) {
+  if (data.settings) {
+    state.settings = migrateSettingsSchema({ ...state.settings, ...data.settings, offlineMode: state.settings.offlineMode });
+  }
+  if (data.stationReadPositions) {
+    const positions = getStationReadPositions();
+    for (const [id, pos] of Object.entries(data.stationReadPositions)) {
+      if (pos && (pos.updatedAt || 0) >= (positions[id]?.updatedAt || 0)) positions[id] = pos;
+    }
+    SafeStorage.setItem(STATION_READ_STORAGE_KEY, positions);
   }
 }
 
-// Sanitizes books payload for cloud sync to ensure maximum compactness
-function sanitizeBooksForCloudSync(books) {
-  if (!Array.isArray(books)) return [];
-  return books.map(book => {
-    return {
-      id: book.id,
-      title: book.title || 'Untitled',
-      wordTarget: book.wordTarget || 80000,
-      bestWpm: book.bestWpm || 0,
-      createdAt: book.createdAt || Date.now(),
-      updatedAt: book.updatedAt || Date.now(),
-      lastStationUpdate: book.lastStationUpdate || 0,
-      pages: (book.pages || []).map(page => ({
-        id: page.id,
-        number: page.number,
-        description: page.description || '',
-        tags: Array.isArray(page.tags) ? page.tags : [],
-        locked: Boolean(page.locked),
-        targetWordCount: page.targetWordCount || 300,
-        createdAt: page.createdAt || Date.now(),
-        updatedAt: page.updatedAt || Date.now(),
-        // Compact chunks: store as { t: text, s: timestamp } or clean objects without bloat
-        chunks: (page.chunks || []).map(chunk => {
-          if (typeof chunk === 'string') return { text: chunk };
-          return {
-            id: chunk.id,
-            text: chunk.text || '',
-            timestamp: chunk.timestamp || null
-          };
-        })
-      }))
-    };
+function selectCloudPage(data) {
+  if (state.books.some(b => b.id === data.activeBookId)) state.activeBookId = data.activeBookId;
+  const active = getActiveBook();
+  state.activeBookId = active?.id || null;
+  const wanted = data.currentPageId || state.currentPageId;
+  state.currentPageId = active?.pages.find(p => p.id === wanted)?.id || active?.pages.at(-1)?.id || null;
+}
+
+function syncError(session, error) {
+  if (session !== firestoreSession) return;
+  console.warn('[Firestore] Sync paused', error);
+  setSyncStatus('⚠️ Sync paused — ' + (error.message || error.code || error));
+}
+
+function cloudJob(session, job) {
+  // Pulls, listener notifications and writes share one queue per account. A
+  // late result from the previous login must never update the new namespace.
+  session.queue = session.queue.then(async () => {
+    if (session !== firestoreSession) return;
+    await job();
+  }).catch(error => syncError(session, error));
+  return session.queue;
+}
+
+function checkCloud(session) {
+  if (session !== firestoreSession || session.uid !== currentUser?.uid) throw new Error('Account changed');
+  if (session.future) throw new Error('Please reload to update');
+  if (state.settings.offlineMode || !navigator.onLine) throw new Error('Offline. Saved locally.');
+}
+
+async function waitForReplay(session) {
+  while (activeTypewriterTimer !== null && session === firestoreSession) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  checkCloud(session);
+}
+
+// Store the confirmed baseline and local manuscripts in a single transaction.
+// Losing either side independently could turn an interrupted pull into deletes.
+async function checkpoint(session) {
+  const database = await getIndexedDBInstance();
+  checkCloud(session);
+  if (!database) throw new Error('IndexedDB unavailable. Cannot record sync progress.');
+  await new Promise((resolve, reject) => {
+    const tx = database.transaction(IDB_STORE_DOCUMENTS, 'readwrite');
+    const store = tx.objectStore(IDB_STORE_DOCUMENTS);
+    for (const [name, value] of [['typewriter_books', state.books], ['firestore_baseline', session.base]]) {
+      store.put({ key: getStorageKey(name), value, schemaVersion: CURRENT_SCHEMA_VERSION, updatedAt: Date.now() });
+    }
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error || new Error('Could not save sync progress'));
   });
 }
 
-function syncToFirestore(userIntentReset = false) {
-  if (state.settings && state.settings.offlineMode) return;
-  if (!db || !currentUser || isAnonymousUser()) return;
-  if (requiresEmailVerification()) {
-    showVerificationRequiredNotice();
-    return;
-  }
+function protectEmptyLibrary(session, library) {
+  if (!isLocalEmptyOrDefault(library)) return false;
+  // Even a default note with the same ID as a real cloud book is not proof
+  // of a deletion. Only finish recorded deletes, or preserve an unchanged
+  // default that was already part of the last confirmed library.
+  if (session.base.size && [...session.base.values()].every(base => base.deleting)) return false;
+  const note = library[0];
+  return !note || CloudStore.changed(note, session.base.get(note.id));
+}
 
-  // Pull-before-push guard: don't push until initial remote snapshot has arrived
-  if (!initialSnapshotReceived && !userIntentReset) {
-    console.log("[FirestoreSync] Pull-before-push: deferring push until initial snapshot is received.");
-    hasDeferredPushBeforeInitialSnapshot = true;
-    return;
-  }
+async function deleteCloudBooks(session, local) {
+  const books = session.ref.collection('books');
+  const removed = [...session.base].filter(([id]) => !local.has(id));
+  if (!removed.length) return;
 
-  if (userIntentReset) {
-    if (firestoreSyncTimeout) {
-      clearTimeout(firestoreSyncTimeout);
-      firestoreSyncTimeout = null;
+  if (removed.some(([, base]) => !base.deleting)) {
+    const snapshot = await books.get(CloudStore.server);
+    const saved = await Promise.all(snapshot.docs
+      .filter(doc => !session.base.get(doc.id)?.deleting)
+      .map(doc => CloudStore.readBook(doc, !session.base.get(doc.id)?.pending)));
+    checkCloud(session);
+    if (saved.length) {
+      const stash = { books: saved, settings: state.settings, timestamp: Date.now() };
+      if (!SafeStorage.setItem('typewriter_safety_cloud_backup', stash)) {
+        if (!await idbSet('typewriter_safety_cloud_backup', stash)) throw new Error('Local safety backup failed');
+      }
+      await writeCloudBackup(session.ref, saved, 'full_reset', 'Cloud Pre-Overwrite Safety Backup');
     }
-    return executeFirestoreSync(true);
+    removed.forEach(([, base]) => { base.deleting = true; });
+    await checkpoint(session);
+  }
+  for (const [id] of removed) {
+    checkCloud(session);
+    if (state.books.some(b => b.id === id)) throw new Error('Deletion cancelled. Retrying sync.');
+    await CloudStore.deleteTree(db, books.doc(id), () => checkCloud(session));
+    session.base.delete(id);
+    await checkpoint(session);
+  }
+}
+
+async function pushLibrary(session, reset = false) {
+  checkCloud(session);
+  if (!session.ready) return;
+  const root = (await session.ref.get(CloudStore.server)).data() || {};
+  checkCloud(session);
+  CloudStore.checkVersion(root);
+  if (root.schemaVersion !== 2 && Array.isArray(root.books)) {
+    // A fresh device may read the legacy document, but never use the default
+    // note as migration input. Only migrate once we have real local work.
+    if (isLocalEmptyOrDefault() && !reset) return setSyncStatus('☁️ Local only');
+    return pullLibrary(session, true);
   }
 
-  // Debounce rapid typing sync calls so Firestore writes aren't hammered on every keystroke
-  if (firestoreSyncTimeout) {
-    clearTimeout(firestoreSyncTimeout);
+  const generation = session.generation;
+  const library = sanitizeBooksForCloudSync(state.books);
+  const local = CloudStore.byId(library);
+  if (!reset && protectEmptyLibrary(session, library)) {
+    if (session.base.size) return pullLibrary(session);
+    return setSyncStatus('☁️ Local only');
   }
+  setSyncStatus('🔄 Syncing…');
+  const groups = [];
+  const confirmed = new Map();
+  for (const book of library) {
+    const old = session.base.get(book.id);
+    if (!CloudStore.changed(book, old)) continue;
+    // Even same-size edits need a new metadata revision for inactive readers.
+    if (old && old.hash === CloudStore.hash(CloudStore.metadata(book))) {
+      book.updatedAt = Date.now();
+      state.books.find(b => b.id === book.id).updatedAt = book.updatedAt;
+    }
+    groups.push(...CloudStore.bookOps(session.ref.collection('books').doc(book.id), book, old));
+    confirmed.set(book.id, CloudStore.baseline(book));
+  }
+  const pointers = cloudPointers();
+  const pointerHash = CloudStore.hash(pointers);
+  const writeRoot = root.schemaVersion !== 2 || pointerHash !== session.pointers;
+  if (writeRoot) {
+    session.lastWriteId = db.collection('users').doc().id;
+    groups.push([{ ref: session.ref, merge: true, data: {
+      ...pointers, schemaVersion: 2, lastWriteId: session.lastWriteId, lastSynced: CloudStore.timestamp()
+    } }]);
+  }
+  const deleting = [...session.base.keys()].some(id => !local.has(id));
+  if (deleting) await deleteCloudBooks(session, local);
+  await CloudStore.commit(db, groups, () => checkCloud(session), async () => {
+    // A split write may leave an old pageCount over a partially updated
+    // collection. Only the originating device may repair it from its complete
+    // cached copy. Never treat these tentative page IDs as confirmed hashes.
+    for (const [id, next] of confirmed) {
+      const prior = session.base.get(id) || { pages: new Map() };
+      prior.pending = true;
+      for (const [pageId, page] of next.pages) {
+        if (!prior.pages.has(pageId)) prior.pages.set(pageId, { hash: null, partCount: page.partCount });
+      }
+      session.base.set(id, prior);
+    }
+    await checkpoint(session);
+  });
+  checkCloud(session);
+  for (const [id, entry] of confirmed) session.base.set(id, entry);
+  session.pointers = pointerHash;
+  await checkpoint(session);
+  checkCloud(session);
+  listenForPages(session);
+  if (session.generation !== generation) return;
+  if (!groups.length && !deleting) return setSyncStatus('☁️ Up to date');
+  setSyncStatus(reset ? '☁️ Studio Reset Synced' : '☁️ Firestore Synced');
+  if (!reset) {
+    showTopSyncNotification('☁️ Synced with Firestore');
+    checkAndPerformDailyCloudBackup();
+  }
+}
 
+function syncToFirestore(userIntentReset = false) {
+  if (!db || !currentUser || isAnonymousUser()) return;
+  if (requiresEmailVerification()) return showVerificationRequiredNotice();
+  const session = firestoreSession;
+  if (!session || session.future) return;
+  session.generation++;
+  clearTimeout(firestoreSyncTimeout);
+  if (state.settings.offlineMode || !navigator.onLine) {
+    session.ready = false;
+    return setSyncStatus('☁️ Offline — saved locally');
+  }
+  setSyncStatus('☁️ Sync pending');
+  if (userIntentReset) return executeFirestoreSync(true);
   firestoreSyncTimeout = setTimeout(() => {
     firestoreSyncTimeout = null;
-    executeFirestoreSync(false);
+    executeFirestoreSync();
   }, 1200);
 }
 
-async function executeFirestoreSync(userIntentReset = false) {
-  if (!db || !currentUser || isAnonymousUser()) return;
-  if (requiresEmailVerification()) {
-    showVerificationRequiredNotice();
-    return;
-  }
-
-  // Pull-before-push guard on boot/sign-in
-  if (!initialSnapshotReceived && !userIntentReset) {
-    console.log("[FirestoreSync] Pull-before-push: execution deferred until initial snapshot is received.");
-    hasDeferredPushBeforeInitialSnapshot = true;
-    return;
-  }
-
-  // Read the current cloud doc (or use the last snapshot)
-  let cloudData = lastKnownCloudData;
-  if (!cloudData && typeof navigator !== 'undefined' && navigator.onLine) {
-    try {
-      const remoteDoc = await db.collection("users").doc(currentUser.uid).get();
-      if (remoteDoc && remoteDoc.exists) {
-        cloudData = remoteDoc.data();
-        lastKnownCloudData = cloudData;
-      }
-    } catch (fetchErr) {
-      console.warn("[FirestoreSync] Could not read remote user doc before push:", fetchErr);
-    }
-  }
-
-  const cloudBooks = (cloudData && Array.isArray(cloudData.books)) ? cloudData.books : [];
-  const hasCloudBooks = cloudBooks.length > 0;
-
-  // Gate every cloud push: if cloud doc has non-empty books and local books are empty or default first note,
-  // SKIP the push and apply the cloud snapshot locally instead. Never overwrite non-empty cloud books with empty local state.
-  if (!userIntentReset) {
-    const localEmptyOrDefault = isLocalEmptyOrDefault(state.books);
-
-    if (hasCloudBooks && localEmptyOrDefault) {
-      console.warn(`[FirestoreSync] Cloud has ${cloudBooks.length} books, but local state is empty or default first note. Skipping cloud push and restoring from cloud backup.`);
-      if (DOM.syncStatus) DOM.syncStatus.textContent = "☁️ Restored from Cloud";
-      applyRemoteSnapshot(cloudData);
-      showToast("Restored your manuscripts from cloud backup.");
-      return;
-    }
-
-    if (localEmptyOrDefault) {
-      // Auto-created default book must never trigger a cloud write on its own
-      console.log("[FirestoreSync] Local books contain only auto-created default note. Skipping cloud write.");
-      if (DOM.syncStatus) DOM.syncStatus.textContent = "☁️ Up to date";
-      return;
-    }
-  }
-
-  const sanitizedBooks = sanitizeBooksForCloudSync(state.books);
-  const outgoingCount = Array.isArray(sanitizedBooks) ? sanitizedBooks.length : 0;
-  const cloudBooksCount = cloudBooks.length;
-
-  // Safety net: before any push that would put fewer books in the cloud than are already there,
-  // stash the outgoing cloud payload somewhere recoverable (a separate Firestore field or a local backup key).
-  let backupField = null;
-  if (cloudBooksCount > 0 && outgoingCount < cloudBooksCount) {
-    console.warn(`[FirestoreSync] Safety net: Outgoing payload has ${outgoingCount} books vs ${cloudBooksCount} in cloud. Stashing safety backup.`);
-    backupField = {
-      books: cloudBooks,
-      stashedAt: Date.now(),
-      reason: userIntentReset ? 'user_reset' : 'fewer_books_guard'
-    };
-
-    SafeStorage.setItem('typewriter_safety_cloud_backup', {
-      books: cloudBooks,
-      outgoingBooks: sanitizedBooks,
-      timestamp: Date.now(),
-      reason: userIntentReset ? 'user_reset' : 'fewer_books_guard'
-    });
-
-    if (typeof createSafetyBackupForReset === 'function') {
-      createSafetyBackupForReset(cloudBooks, state.settings, 'Cloud Pre-Overwrite Safety Backup');
-    }
-  }
-
-  if (DOM.syncStatus) DOM.syncStatus.textContent = "🔄 Syncing...";
-
-  const writeId = 'w_' + Date.now() + '_' + Math.random().toString(36).substr(2, 7);
-  localClientWriteId = writeId;
-
-  const payload = {
-    books: sanitizedBooks,
-    settings: state.settings,
-    activeBookId: state.activeBookId,
-    currentPageId: state.currentPageId,
-    stationReadPositions: typeof getStationReadPositions === 'function' ? getStationReadPositions() : {},
-    lastWriteId: writeId,
-    lastSynced: firebase.firestore.FieldValue.serverTimestamp()
-  };
-
-  if (backupField) {
-    payload.previousCloudBooksBackup = backupField;
-  }
-
-  const payloadSize = estimatePayloadByteSize(payload);
-  const MAX_FIRESTORE_SIZE = 950 * 1024; // 950 KB threshold (below Firestore 1,048,576 bytes limit)
-
-  if (payloadSize > MAX_FIRESTORE_SIZE) {
-    console.warn(`[FirestoreSync] Manuscript payload size (${Math.round(payloadSize / 1024)} KB) exceeds safe Firestore document limit.`);
-    if (DOM.syncStatus) DOM.syncStatus.textContent = "⚠️ Cloud Limit: Use Google Drive Sync";
-    showToast("⚠️ Manuscript exceeds Firestore 1MB limit. Syncing to Google Drive / local disk.");
-    // Auto-backup to Google Drive if authorized
-    if (googleAccessToken) {
-      saveBackupToDrive().catch(() => {});
-    }
-    return;
-  }
-
-  try {
-    await db.collection("users").doc(currentUser.uid).set(payload, { merge: true });
-    lastKnownCloudData = { ...payload, books: sanitizedBooks };
-    if (DOM.syncStatus) DOM.syncStatus.textContent = userIntentReset ? "☁️ Studio Reset Synced" : "☁️ Firestore Synced";
-    if (!userIntentReset) {
-      showTopSyncNotification("☁️ Synced with Firestore");
-      checkAndPerformDailyCloudBackup();
-    }
-  } catch (e) {
-    console.warn("Firestore sync error:", e);
-    if (e.code === 'permission-denied' && isEmailPasswordUser()) {
-      showVerificationRequiredNotice();
-      return;
-    }
-    if (DOM.syncStatus) DOM.syncStatus.textContent = "☁️ Local (Sync paused)";
-  }
+function executeFirestoreSync(reset = false) {
+  const session = firestoreSession;
+  if (!session || session.future || !currentUser || isAnonymousUser() || requiresEmailVerification()) return Promise.resolve();
+  clearTimeout(firestoreSyncTimeout);
+  firestoreSyncTimeout = null;
+  return cloudJob(session, async () => {
+    checkCloud(session);
+    if (!session.ready) await pullLibrary(session);
+    await pushLibrary(session, reset);
+    retryStationWrites();
+  });
 }
 
-function applyRemoteSnapshot(data) {
-  if (!data) return;
-  const migrated = migratePayloadToLatest(data) || data;
-  let changed = false;
+function bindRemoteBook(remote, local, base) {
+  const merged = CloudStore.mergeBook(local && sanitizeBooksForCloudSync([local])[0], remote, base);
+  return libraryBook({ ...local, ...merged });
+}
 
-  if (migrated.books && Array.isArray(migrated.books) && migrated.books.length > 0) {
-    if (JSON.stringify(state.books) !== JSON.stringify(migrated.books)) {
-      state.books = migrated.books;
-      changed = true;
+async function pullLibrary(session, migrateNow = false, forceId = null) {
+  checkCloud(session);
+  const first = !session.ready;
+  session.ready = false;
+  const generation = session.generation;
+  let data = (await session.ref.get(CloudStore.server)).data() || {};
+  checkCloud(session);
+  CloudStore.checkVersion(data);
+  const legacy = data.schemaVersion !== 2 && Array.isArray(data.books);
+  const empty = protectEmptyLibrary(session, sanitizeBooksForCloudSync(state.books));
+  if (legacy && (migrateNow || !isLocalEmptyOrDefault())) {
+    setSyncStatus('🔄 Verifying cloud migration…');
+    session.lastWriteId = db.collection('users').doc().id;
+    session.promoting = true;
+    try {
+      data = await CloudStore.migrate(db, session.ref, empty ? [] : sanitizeBooksForCloudSync(state.books),
+        { ...cloudPointers(), lastWriteId: session.lastWriteId }, sanitizeBooksForCloudSync, () => checkCloud(session));
+    } finally {
+      session.promoting = false;
     }
+    CloudStore.checkVersion(data);
+    if (data?.schemaVersion !== 2) throw new Error('Migration incomplete');
   }
-
-  if (migrated.settings && typeof migrated.settings === 'object') {
-    if (JSON.stringify(state.settings) !== JSON.stringify({ ...state.settings, ...migrated.settings })) {
-      state.settings = { ...state.settings, ...migrated.settings };
-      changed = true;
+  await waitForReplay(session);
+  if (data.schemaVersion !== 2 && Array.isArray(data.books)) {
+    // Read-only legacy restore. The first edit will use the verified migration.
+    if (isLocalEmptyOrDefault() && data.books.length) {
+      state.books = data.books.map(libraryBook);
+      const legacyBooks = sanitizeBooksForCloudSync(state.books);
+      session.base = new Map(legacyBooks.map(b => [b.id, CloudStore.baseline(b)]));
+      await checkpoint(session);
+      checkCloud(session);
     }
-  }
-
-  if (migrated.stationReadPositions && typeof migrated.stationReadPositions === 'object' && typeof getStationReadPositions === 'function') {
-    const local = getStationReadPositions();
-    let mergedChanged = false;
-    const merged = { ...local };
-    for (const [bId, remotePos] of Object.entries(migrated.stationReadPositions)) {
-      if (!remotePos || typeof remotePos !== 'object') continue;
-      const localPos = local[bId];
-      if (!localPos || (remotePos.updatedAt || 0) >= (localPos.updatedAt || 0)) {
-        merged[bId] = remotePos;
-        mergedChanged = true;
-      }
-    }
-    if (mergedChanged) {
-      SafeStorage.setItem('station_read_positions', merged);
-    }
-  }
-
-  if (migrated.activeBookId && state.books.some(b => b.id === migrated.activeBookId)) {
-    if (state.activeBookId !== migrated.activeBookId) {
-      state.activeBookId = migrated.activeBookId;
-      changed = true;
-    }
-  } else if (state.books.length > 0 && (!state.activeBookId || !state.books.some(b => b.id === state.activeBookId))) {
-    state.activeBookId = state.books[0].id;
-    changed = true;
-  }
-
-  const activeBook = getActiveBook();
-  if (migrated.currentPageId && activeBook && activeBook.pages && activeBook.pages.some(p => p.id === migrated.currentPageId)) {
-    if (state.currentPageId !== migrated.currentPageId) {
-      state.currentPageId = migrated.currentPageId;
-      changed = true;
-    }
-  } else if (activeBook && activeBook.pages && activeBook.pages.length > 0) {
-    const lastPageId = activeBook.pages[activeBook.pages.length - 1].id;
-    if (state.currentPageId !== lastPageId) {
-      state.currentPageId = lastPageId;
-      changed = true;
-    }
-  }
-
-  if (changed) {
+    applyRemoteSettings(data);
+    selectCloudPage(data);
+    session.ready = true;
     saveStorage(false);
     renderAll();
-    showTopSyncNotification("☁️ Synced across devices");
+    setSyncStatus('☁️ Restored from cloud');
+    reconcileStationPublishState();
+    return;
   }
+
+  // Subscribe before scanning so a concurrent repair or final batch can
+  // wake a fresh device even when its first read sees a partial collection.
+  listenForBooks(session);
+  const docs = (await session.ref.collection('books').get(CloudStore.server)).docs;
+  await waitForReplay(session);
+  const activeId = data.activeBookId || state.activeBookId;
+  docs.sort((a, b) => Number(b.id === activeId) - Number(a.id === activeId));
+  const ids = new Set(docs.map(d => d.id));
+  const incoming = new Map();
+  const restore = empty && docs.length && isLocalEmptyOrDefault() && generation === session.generation;
+  if (restore) session.base.clear();
+  // Fetch the active book first. Only complete, count-checked books are ever
+  // exposed to the editor. Load the rest in the background before allowing
+  // any cloud write, including a replacement Station push.
+  for (const [i, doc] of docs.entries()) {
+    const base = session.base.get(doc.id);
+    if (base && !state.books.some(b => b.id === doc.id)) continue;
+    if (first || doc.id === forceId || !base || base.pending || base.hash !== CloudStore.hash(doc.data())) {
+      const book = await CloudStore.readBook(doc, !base?.pending);
+      await waitForReplay(session);
+      incoming.set(doc.id, { book, hash: CloudStore.hash(doc.data()) });
+      if (i === 0 && restore && generation === session.generation) {
+        state.books = [libraryBook(book)];
+        session.base.set(book.id, CloudStore.baseline(book));
+        await checkpoint(session);
+        await waitForReplay(session);
+        applyRemoteSettings(data);
+        selectCloudPage(data);
+        renderAll();
+      }
+    }
+  }
+
+  await waitForReplay(session);
+  const existing = CloudStore.byId(state.books);
+  for (const [id, base] of session.base) {
+    if (ids.has(id) || base.deleting || base.pending) continue;
+    const local = existing.get(id);
+    if (local && !CloudStore.changed(sanitizeBooksForCloudSync([local])[0], base)) existing.delete(id);
+    session.base.delete(id);
+  }
+  for (const [id, { book, hash }] of incoming) {
+    const base = session.base.get(id);
+    const local = existing.get(id);
+    if (base && !local) continue;
+    existing.set(id, bindRemoteBook(book, local, base));
+    session.base.set(id, { ...CloudStore.baseline(book), hash });
+  }
+  state.books = [...existing.values()];
+  if (session.generation === generation && !firestoreSyncTimeout) {
+    applyRemoteSettings(data);
+    selectCloudPage(data);
+    session.pointers = CloudStore.hash(cloudPointers());
+  } else selectCloudPage({});
+  PageWordCountCache.invalidate();
+  await checkpoint(session);
+  checkCloud(session);
+  session.ready = true;
+  saveStorage(false);
+  renderAll();
+  listenForPages(session);
+  if (first || incoming.size) reconcileStationPublishState();
+  const local = sanitizeBooksForCloudSync(state.books);
+  const dirty = local.some(book => CloudStore.changed(book, session.base.get(book.id))) ||
+    [...session.base.keys()].some(id => !existing.has(id));
+  if (dirty && (!isLocalEmptyOrDefault() || session.base.size)) syncToFirestore();
+  else if (!firestoreSyncTimeout) setSyncStatus(legacy ? '☁️ Cloud migration verified' : '☁️ Up to date');
+  if (legacy && !dirty) checkAndPerformDailyCloudBackup();
+}
+
+function listenForBooks(session) {
+  if (session.stopBooks) return;
+  session.stopBooks = session.ref.collection('books').onSnapshot({ includeMetadataChanges: true }, snapshot => {
+    if (snapshot.metadata.hasPendingWrites || snapshot.metadata.fromCache) return;
+    cloudJob(session, () => {
+      if (snapshot.size !== session.base.size ||
+          snapshot.docs.some(doc => session.base.get(doc.id)?.hash !== CloudStore.hash(doc.data()))) {
+        return pullLibrary(session);
+      }
+    });
+  }, error => syncError(session, error));
+}
+
+function listenForPages(session) {
+  const id = state.activeBookId;
+  if (session.active === id) return;
+  session.stopPages?.();
+  session.active = id;
+  if (!id) return;
+  session.stopPages = session.ref.collection('books').doc(id).collection('pages').orderBy('number')
+    .onSnapshot({ includeMetadataChanges: true }, snapshot => {
+      if (snapshot.metadata.hasPendingWrites || snapshot.metadata.fromCache) return;
+      cloudJob(session, () => {
+        const base = session.base.get(id);
+        if (session.active !== id || !base || base.deleting) return;
+        if (snapshot.size !== base.pages.size ||
+            snapshot.docs.some(doc => base.pages.get(doc.id)?.wireHash !== CloudStore.hash(doc.data()))) {
+          return pullLibrary(session, false, id);
+        }
+      });
+    }, error => syncError(session, error));
+}
+
+function subscribeToFirestore(uid) {
+  if (!db || isAnonymousUser() || requiresEmailVerification()) return;
+  firestoreUnsubscribe?.();
+  const session = firestoreSession = {
+    uid, ref: db.collection('users').doc(uid), generation: 0, ready: false,
+    queue: Promise.resolve(), base: new Map()
+  };
+  const baselineKey = getStorageKey('firestore_baseline');
+  setSyncStatus('☁️ Checking Firestore…');
+  firestoreUnsubscribe = () => {
+    session.stopRoot?.();
+    session.stopBooks?.();
+    session.stopPages?.();
+    clearTimeout(firestoreSyncTimeout);
+    if (firestoreSession === session) firestoreSession = null;
+  };
+  cloudJob(session, async () => {
+    await storageHydration;
+    session.base = await idbGet(baselineKey, new Map());
+    if (session !== firestoreSession) return;
+    if (!navigator.onLine || state.settings.offlineMode) setSyncStatus('☁️ Offline — saved locally');
+    session.stopRoot = session.ref.onSnapshot({ includeMetadataChanges: true }, snapshot => {
+      if (snapshot.metadata.hasPendingWrites || snapshot.metadata.fromCache || session !== firestoreSession) return;
+      const data = snapshot.data();
+      if (Number(data?.schemaVersion) > 2) {
+        session.future = true;
+        setSyncStatus('⚠️ Please reload to update');
+        return;
+      }
+      if (data?.lastWriteId && data.lastWriteId === session.lastWriteId && (session.ready || session.promoting)) return;
+      cloudJob(session, () => pullLibrary(session));
+    }, error => syncError(session, error));
+  });
 }
 
 function reconcileStationPublishState() {
   if (!db || !currentUser || isAnonymousUser() || !Array.isArray(state.books)) return Promise.resolve();
-  return db.collection('station').get().then(snapshot => {
+  const uid = currentUser.uid;
+  return db.collection('station').where('ownerUid', '==', uid).get().then(snapshot => {
+    if (uid !== currentUser?.uid) return;
+    if (snapshot.metadata.fromCache) return;
     const stationDocs = new Map(snapshot.docs.map(doc => [doc.id, doc.data()]));
+    const stopping = SafeStorage.getJSON(stationStopKey(uid), {});
     let changed = false;
     state.books.forEach(book => {
-      const stationData = stationDocs.get(book.id);
+      const stationData = !stationDeletionPending(book.id) && stationDocs.get(book.id);
       const nextPublished = Boolean(stationData);
-      const nextLive = Boolean(stationData && stationData.isLive);
+      // A concurrent read can still see the old live flag during reconnect.
+      const nextLive = Boolean(stationData?.isLive && !Object.hasOwn(stopping, book.id));
       const nextName = stationData && typeof stationData.stationName === 'string' ? stationData.stationName : '';
       if (Boolean(book.stationPublished) !== nextPublished || Boolean(book.stationLive) !== nextLive || (book.stationName || '') !== nextName) {
         book.stationPublished = nextPublished;
@@ -1471,70 +1639,6 @@ function reconcileStationPublishState() {
   }).catch(error => {
     console.warn('[Station] Could not reconcile publish state:', error);
   });
-}
-
-function subscribeToFirestore(uid) {
-  if (!db) return;
-  if (firestoreUnsubscribe) firestoreUnsubscribe();
-
-  initialSnapshotReceived = false;
-  hasDeferredPushBeforeInitialSnapshot = false;
-
-  firestoreUnsubscribe = db.collection("users").doc(uid).onSnapshot((doc) => {
-    const isFirstSnapshot = !initialSnapshotReceived;
-    initialSnapshotReceived = true;
-
-    if (!doc.exists) {
-      lastKnownCloudData = null;
-      if (hasDeferredPushBeforeInitialSnapshot) {
-        hasDeferredPushBeforeInitialSnapshot = false;
-        if (!isLocalEmptyOrDefault(state.books)) {
-          syncToFirestore();
-        }
-      }
-      return;
-    }
-
-    // Ignore local write echoes to avoid unwanted UI re-renders while typing/replaying
-    if (doc.metadata && doc.metadata.hasPendingWrites) {
-      return;
-    }
-
-    const data = doc.data();
-    if (!data) return;
-    lastKnownCloudData = data;
-
-    // If this snapshot was produced by this client's own write, do not re-render or interrupt playback
-    if (data.lastWriteId && data.lastWriteId === localClientWriteId) {
-      if (DOM.syncStatus) DOM.syncStatus.textContent = "☁️ Firestore Synced";
-      return;
-    }
-
-    // If a keystroke replay animation is currently active, defer applying remote snapshot until replay finishes
-    if (activeTypewriterTimer !== null) {
-      pendingRemoteSnapshot = data;
-      return;
-    }
-
-    applyRemoteSnapshot(data);
-    reconcileStationPublishState();
-
-    if (isFirstSnapshot && hasDeferredPushBeforeInitialSnapshot) {
-      hasDeferredPushBeforeInitialSnapshot = false;
-      if (!isLocalEmptyOrDefault(state.books)) {
-        syncToFirestore();
-      }
-    }
-  }, (e) => {
-    console.warn("Firestore snapshot error:", e);
-    if (e.code === 'permission-denied' && isEmailPasswordUser()) {
-      showVerificationRequiredNotice();
-    }
-  });
-}
-
-function loadFromFirestore(uid) {
-  subscribeToFirestore(uid);
 }
 
 // ─── PUBLIC STATION ─────────────────────────────────────────
@@ -1576,7 +1680,7 @@ function getStationRoute() {
 }
 
 function formatStationPageDate(page, bookData) {
-  let timeVal = page && page.createdAt;
+  let timeVal = page && (page.firstChunkAt || page.createdAt);
   if (!timeVal && page && Array.isArray(page.chunks)) {
     for (const chunk of page.chunks) {
       if (chunk && chunk.timestamp) {
@@ -1607,12 +1711,10 @@ function getChatRoute() {
 }
 
 function stationPagesForBook(book) {
-  return (sanitizeBooksForCloudSync([book])[0]?.pages || []).map(page => ({
-    number: page.number,
-    chunks: (page.chunks || []).map(chunk => ({
-      text: chunk.text || '',
-      timestamp: chunk.timestamp || null
-    }))
+  return sanitizeBooksForCloudSync([book])[0].pages.map(page => ({
+    pageId: page.id, number: page.number, wordCount: CloudStore.words(page),
+    firstChunkAt: page.chunks.find(c => c.timestamp)?.timestamp || null,
+    chunks: page.chunks.map(({ text, timestamp }) => ({ text, timestamp }))
   }));
 }
 
@@ -1692,17 +1794,21 @@ function getStationReadPositions() {
 
 function saveStationReadPositions(positions) {
   SafeStorage.setItem(STATION_READ_STORAGE_KEY, positions);
-  if (db && currentUser && !isAnonymousUser()) {
-    db.collection("users").doc(currentUser.uid).set({
-      stationReadPositions: positions
-    }, { merge: true }).catch(err => {
-      console.warn('[Station] Could not sync read position to Firestore:', err);
-    });
-  }
+  const session = firestoreSession;
+  if (!session || session.future || state.settings.offlineMode || !navigator.onLine) return;
+  cloudJob(session, async () => {
+    checkCloud(session);
+    // Reading a Station must not start migration or upload a default note.
+    const user = (await session.ref.get(CloudStore.server)).data();
+    CloudStore.checkVersion(user);
+    checkCloud(session);
+    session.lastWriteId = db.collection('users').doc().id;
+    await session.ref.set({ stationReadPositions: positions, lastWriteId: session.lastWriteId }, { merge: true });
+  });
 }
 
 function getStationUnreadInfo(bookId, bookData) {
-  const pages = (bookData && Array.isArray(bookData.pages)) ? bookData.pages : [];
+  const pages = stationIndex(bookData);
   const totalPages = pages.length;
   if (!bookId || totalPages === 0) {
     return {
@@ -1779,38 +1885,172 @@ function recordStationPageSeen(bookId, pageIndex, totalPages = null) {
   }
 }
 
-function stationPayloadForBook(book, overrides = {}) {
-  const payload = {
-    ownerUid: currentUser.uid,
-    isGuest: isAnonymousUser(),
-    title: book.title || 'Untitled',
-    stationName: typeof book.stationName === 'string' ? book.stationName.trim().slice(0, 40) : '',
-    isLive: Boolean(book.stationLive),
-    liveDraft: '',
-    pages: stationPagesForBook(book),
-    display: getStationDisplaySettings(),
-    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-    lastWrite: firebase.firestore.FieldValue.serverTimestamp(),
-    ...overrides
-  };
-  if (overrides.updatedAt === null) delete payload.updatedAt;
-  payload.lastWrite = firebase.firestore.FieldValue.serverTimestamp();
-  return payload;
-}
+const stationJobs = new Map();
+const stationBaselines = new Map();
+const pendingStationDeletes = new Set();
 
-function pushStationSnapshot(book, overrides = {}, replace = false) {
-  if (!db || !currentUser || !book || (!book.stationPublished && !overrides.publish) || (requiresEmailVerification() && !isAnonymousUser())) return Promise.resolve(false);
-  const cleanOverrides = { ...overrides };
-  delete cleanOverrides.publish;
-  const payload = stationPayloadForBook(book, cleanOverrides);
-  const writeOptions = replace ? undefined : { merge: true };
-  return db.collection('station').doc(book.id).set(payload, writeOptions).then(() => {
-    lastStationError = null;
-    return true;
-  }).catch(error => {
-    console.warn('[Station] Push failed:', error);
+function stationJob(id, work) {
+  const previous = stationJobs.get(id) || Promise.resolve();
+  const next = previous.then(work).catch(error => {
+    console.warn('[Station] Write failed', error);
     lastStationError = error;
     return false;
+  }).finally(() => {
+    if (stationJobs.get(id) === next) stationJobs.delete(id);
+  });
+  stationJobs.set(id, next);
+  return next;
+}
+
+function stationIndex(data) {
+  return data?.pageIndex || data?.pages || [];
+}
+
+function stationPayloadForBook(book, pages, owner, previous, overrides) {
+  const pageIndex = pages.map(({ pageId, number, wordCount, firstChunkAt }) =>
+    ({ pageId, number, wordCount, firstChunkAt }));
+  return {
+    ...owner,
+    title: book.title || 'Untitled',
+    stationName: (book.stationName || '').trim().slice(0, 40),
+    isLive: overrides.isLive ?? Boolean(book.stationLive),
+    liveDraft: overrides.liveDraft || '',
+    pageCount: pages.length,
+    wordCount: pages.reduce((sum, page) => sum + page.wordCount, 0),
+    pageIndex,
+    display: getStationDisplaySettings(),
+    updatedAt: CloudStore.timestamp(),
+    lastWrite: CloudStore.timestamp(),
+    lastUpdateAddedPages: overrides.lastUpdateAddedPages ?? previous?.lastUpdateAddedPages ?? 0
+  };
+}
+
+function pushStationSnapshot(book, overrides = {}) {
+  if (!db || !currentUser || !book || (!book.stationPublished && !overrides.publish) ||
+      (requiresEmailVerification() && !isAnonymousUser())) return Promise.resolve(false);
+  const uid = currentUser.uid;
+  const id = book.id;
+  return stationJob(id, async () => {
+    const check = () => {
+      if (uid !== currentUser?.uid || stationDeletionPending(id) || !navigator.onLine ||
+          (!isAnonymousUser() && (!firestoreSession?.ready || firestoreSession.future || state.settings.offlineMode))) {
+        throw new Error('waiting for the complete library to sync');
+      }
+    };
+    check();
+    const ref = db.collection('station').doc(id);
+    if (overrides.updatedAt === null) {
+      // Streaming draft changes must never republish the editor or resurrect
+      // a book unpublished on another device.
+      await ref.update({ liveDraft: overrides.liveDraft, lastWrite: CloudStore.timestamp() });
+      return true;
+    }
+    const previous = (await ref.get(CloudStore.server)).data();
+    if (!previous && !overrides.publish) throw new Error('this book is no longer published');
+    if (previous && previous.ownerUid !== uid && !STATION_ADMIN_UIDS.includes(uid)) {
+      throw new Error('this Station belongs to another writer');
+    }
+    const owner = previous ? { ownerUid: previous.ownerUid, isGuest: !!previous.isGuest }
+      : { ownerUid: uid, isGuest: isAnonymousUser() };
+    const collection = ref.collection('pages');
+    const cache = stationBaselines.get(id);
+    // A first push on this device (or a different publisher revision) must
+    // account for all existing pages, including an interrupted earlier push.
+    const known = new Map();
+    if (cache && previous?.updatedAt?.isEqual(cache.updatedAt)) {
+      for (const [key, value] of cache.pages) known.set(key, value);
+    } else {
+      const snapshot = await collection.get(CloudStore.server);
+      for (const doc of snapshot.docs) {
+        const data = doc.data();
+        known.set(doc.id, { hash: CloudStore.hash(data), partCount: data.partCount || 0 });
+      }
+    }
+    check();
+    const current = state.books.find(b => b.id === id);
+    if (!Array.isArray(current?.pages)) throw new Error('the editor copy is unavailable');
+    const pages = stationPagesForBook(current);
+    const header = stationPayloadForBook(current, pages, owner, previous, overrides);
+    if (CloudStore.estimatePayloadByteSize(header) > 1000 * 1024) throw new Error('Station contents index too large');
+    const next = new Map();
+    const groups = [];
+    for (const { pageId, ...fields } of pages) {
+      if (next.has(pageId)) throw new Error('Duplicate Station page ID');
+      const old = known.get(pageId);
+      const ops = CloudStore.pageOps(collection.doc(pageId), { ...owner, ...fields }, old?.partCount);
+      const body = ops.at(-1).data;
+      const hash = CloudStore.hash(body);
+      if (old?.hash !== hash) groups.push(ops);
+      next.set(pageId, { hash, partCount: body.partCount || 0 });
+      known.delete(pageId);
+    }
+    for (const [pageId, old] of known) groups.push(CloudStore.pageOps(collection.doc(pageId), null, old.partCount));
+    groups.push([{ ref, data: header }]);
+    stationBaselines.delete(id);
+    await CloudStore.commit(db, groups, check);
+    const saved = (await ref.get(CloudStore.server)).data();
+    if (!saved || CloudStore.hash(saved.pageIndex) !== CloudStore.hash(header.pageIndex)) {
+      throw new Error('the Station changed during publication');
+    }
+    stationBaselines.set(id, { updatedAt: saved.updatedAt, pages: next });
+    lastStationError = null;
+    return true;
+  });
+}
+
+// Only explicit unpublish actions enter this queue. Keep retries scoped to
+// the actual auth uid, including anonymous streams.
+function stationDeleteKey(uid) {
+  return 'station_deletes:' + uid;
+}
+
+function stationDeletionPending(id) {
+  return currentUser && pendingStationDeletes.has(stationDeleteKey(currentUser.uid) + '/' + id);
+}
+
+function saveStationDeletes(uid) {
+  const key = stationDeleteKey(uid);
+  const ids = [...pendingStationDeletes].filter(v => v.startsWith(key + '/')).map(v => v.slice(key.length + 1));
+  const mirrored = SafeStorage.setItem(key, ids);
+  return idbSet(key, ids).then(saved => {
+    if (!saved && !mirrored) throw new Error('Could not record pending unpublish');
+  });
+}
+
+async function retryStationWrites() {
+  if (!db || !currentUser || requiresEmailVerification() || !navigator.onLine) return;
+  const uid = currentUser.uid;
+  const key = stationDeleteKey(uid);
+  const saved = await idbGet(key, []);
+  if (uid !== currentUser?.uid) return;
+  const ids = new Set([...saved, ...SafeStorage.getJSON(key, [])]);
+  ids.forEach(id => pendingStationDeletes.add(key + '/' + id));
+  const jobs = [...ids].map(id => stationJobs.get(id) || deleteStationSnapshot({ id, stationPublished: true }));
+  const stops = SafeStorage.getJSON(stationStopKey(uid), {});
+  for (const [id, revision] of Object.entries(stops)) {
+    if (!ids.has(id) && !stationJobs.has(id)) jobs.push(queueStationStop(uid, id, revision, true));
+  }
+  await Promise.all(jobs);
+}
+
+function deleteStationSnapshot(book) {
+  if (!db || !currentUser || !book?.stationPublished || requiresEmailVerification()) return Promise.resolve(false);
+  const { id } = book;
+  const uid = currentUser.uid;
+  const key = stationDeleteKey(uid) + '/' + id;
+  pendingStationDeletes.add(key);
+  const saved = saveStationDeletes(uid);
+  stationBaselines.delete(id);
+  return stationJob(id, async () => {
+    await saved;
+    const check = () => {
+      if (currentUser?.uid !== uid || !navigator.onLine) throw new Error('Unpublish pending');
+    };
+    check();
+    await CloudStore.deleteTree(db, db.collection('station').doc(id), check);
+    pendingStationDeletes.delete(key);
+    await saveStationDeletes(uid);
+    return true;
   });
 }
 
@@ -1823,14 +2063,14 @@ function stationWriteErrorMessage() {
   if (code === 'unavailable' || code === 'deadline-exceeded') return 'could not reach the Station — check your connection and try again';
   if (code === 'resource-exhausted') return 'the Station quota was exceeded';
   if (code) return `failed (${code})`;
-  return 'failed for an unknown reason';
+  return lastStationError?.message || 'failed for an unknown reason';
 }
 
 function scheduleStationPush(book, overrides = {}, delay = 1200) {
   if (stationPushTimeout) clearTimeout(stationPushTimeout);
   stationPushTimeout = setTimeout(() => {
     stationPushTimeout = null;
-    pushStationSnapshot(book, overrides);
+    if (book.stationLive) pushStationSnapshot(book, overrides);
   }, delay);
 }
 
@@ -1840,7 +2080,7 @@ function scheduleStationDraftPush() {
   if (stationDraftTimeout) clearTimeout(stationDraftTimeout);
   stationDraftTimeout = setTimeout(() => {
     stationDraftTimeout = null;
-    pushStationSnapshot(book, { liveDraft: DOM.draftInput ? DOM.draftInput.value : '', updatedAt: null });
+    if (book.stationLive) pushStationSnapshot(book, { liveDraft: DOM.draftInput ? DOM.draftInput.value : '', updatedAt: null });
   }, 500);
 }
 
@@ -1961,7 +2201,7 @@ function createStationReaderMenu(settings) {
   return menu;
 }
 
-function setupStationFloatingMenu(data, displaySettings, unreadInfo = null) {
+function setupStationFloatingMenu(data, displaySettings, unreadInfo, loadRange) {
   if (!DOM.stationRoot || !DOM.stationContent) return;
 
   const wasOpen = Boolean(document.getElementById('station-floating-panel') && !document.getElementById('station-floating-panel').classList.contains('hidden'));
@@ -2008,7 +2248,7 @@ function setupStationFloatingMenu(data, displaySettings, unreadInfo = null) {
 
   const visitInfo = document.createElement('div');
   visitInfo.className = 'station-visit-info';
-  const totalPageCount = (data.pages || []).length;
+  const totalPageCount = stationIndex(data).length;
   const newPageCount = unreadInfo ? unreadInfo.unreadCount : 0;
   visitInfo.textContent = `${totalPageCount} page${totalPageCount === 1 ? '' : 's'} · ${newPageCount} new since your last visit`;
   navigation.appendChild(visitInfo);
@@ -2020,7 +2260,7 @@ function setupStationFloatingMenu(data, displaySettings, unreadInfo = null) {
     const unreadPillText = unreadInfo.unreadCount === 1 ? '1 unread' : `${unreadInfo.unreadCount} unread`;
     jumpUnreadBtn.innerHTML = `Jump to first unread <span class="station-unread-pill">${unreadPillText}</span>`;
     jumpUnreadBtn.onclick = () => {
-      const targetPage = data.pages && data.pages[unreadInfo.firstUnreadPageIndex];
+      const targetPage = stationIndex(data)[unreadInfo.firstUnreadPageIndex];
       const pageNum = (targetPage && targetPage.number != null) ? targetPage.number : (unreadInfo.firstUnreadPageIndex + 1);
       const unreadEl = document.getElementById('station-first-unread') || document.getElementById(`station-page-${pageNum}`);
       if (unreadEl) {
@@ -2065,7 +2305,7 @@ function setupStationFloatingMenu(data, displaySettings, unreadInfo = null) {
   pageList.setAttribute('aria-label', 'Jump to page');
   const pageButtons = [];
   const pageSections = Array.from(DOM.stationContent.querySelectorAll('.station-page'));
-  (data.pages || []).forEach((page, index) => {
+  stationIndex(data).forEach((page, index) => {
     const pageButton = document.createElement('button');
     pageButton.type = 'button';
     pageButton.className = 'station-page-jump';
@@ -2146,14 +2386,14 @@ function setupStationFloatingMenu(data, displaySettings, unreadInfo = null) {
 
   DOM.stationRoot.append(scrim, toggle, panel);
 
-  const totalPagesInDoc = (data.pages || []).length;
+  const totalPagesInDoc = stationIndex(data).length;
   const updateVisiblePages = () => {
     if (!stationReaderBookId || !DOM.stationRoot || pageSections.length === 0) return;
     const rootRect = DOM.stationRoot.getBoundingClientRect();
     let maxVisibleIdx = -1;
     pageSections.forEach((sec, idx) => {
       const rect = sec.getBoundingClientRect();
-      if (rect.bottom > rootRect.top && rect.top < rootRect.bottom) {
+      if (!sec.dataset.loading && rect.bottom > rootRect.top && rect.top < rootRect.bottom) {
         if (idx > maxVisibleIdx) maxVisibleIdx = idx;
       }
     });
@@ -2168,7 +2408,8 @@ function setupStationFloatingMenu(data, displaySettings, unreadInfo = null) {
       if (!entry.isIntersecting) return;
       const index = pageSections.indexOf(entry.target);
       if (index >= 0) {
-        if (index > maxDisplayedIdx) maxDisplayedIdx = index;
+        if (entry.target.dataset.loading) loadRange(index, updateVisiblePages);
+        else if (index > maxDisplayedIdx) maxDisplayedIdx = index;
         pageButtons.forEach((button, buttonIndex) => {
           const active = buttonIndex === index;
           button.classList.toggle('active', active);
@@ -2247,7 +2488,7 @@ function updateStationSnapshot() {
   const commitCount = getUnpushedCommitCount(book);
   const addedPages = getStationPagesAddedSince(book, book.lastStationUpdate);
   if (!confirm(`Push ${commitCount} new commit${commitCount === 1 ? '' : 's'} to the public Station?`)) return;
-  pushStationSnapshot(book, { isLive: false, liveDraft: '', lastUpdateAddedPages: addedPages }, true).then(success => {
+  pushStationSnapshot(book, { isLive: false, liveDraft: '', lastUpdateAddedPages: addedPages }).then(success => {
     if (!success) {
       showToast(`Couldn't update Station — ${stationWriteErrorMessage()}`);
       return;
@@ -2290,22 +2531,17 @@ async function copyStationLink() {
   showToast('Station link copied.');
 }
 
-function unpublishActiveBook() {
+async function unpublishActiveBook() {
   const book = getActiveBook();
   if (!book || !book.stationPublished) return;
   if (!confirm(`Unpublish "${book.title}" from the Station? Your local book will remain untouched.`)) return;
-  deleteStationSnapshot(book);
+  const deletion = deleteStationSnapshot(book);
   book.stationPublished = false;
   book.stationLive = false;
   saveStorage();
   updateStationControls();
-  showToast(`Unpublished "${book.title}". Your local book is safe.`);
-}
-
-function deleteStationSnapshot(book) {
-  if (db && currentUser && book && book.stationPublished && (!requiresEmailVerification() || isAnonymousUser())) {
-    db.collection('station').doc(book.id).delete().catch(error => console.warn('[Station] Unpublish failed:', error));
-  }
+  if (await deletion) showToast(`Unpublished "${book.title}". Your local book is safe.`);
+  else showToast('Station unpublish pending. Will retry on reconnect.');
 }
 
 function toggleStationLive() {
@@ -2334,22 +2570,54 @@ function toggleStationLive() {
   });
 }
 
-function getPublishedBooks() {
-  return state.books.filter(book => book && (book.stationPublished || book.stationLive));
+// A tab can disappear before Firestore acknowledges pagehide. Record only
+// a metadata update here, entirely separate from manual unpublish requests.
+function stationStopKey(uid) {
+  return 'station_stream_stops:' + uid;
 }
 
-function stopStationBeforeWindowClose() {
-  const publishedBooks = getPublishedBooks();
-  publishedBooks.forEach(book => {
-    book.stationPublished = false;
-    book.stationLive = false;
-    deleteStationSnapshot({ ...book, stationPublished: true });
+function queueStationStop(uid, id, revision, retry = false) {
+  return stationJob(id, async () => {
+    if (uid !== currentUser?.uid || stationDeletionPending(id)) return;
+    const ref = db.collection('station').doc(id);
+    const offAir = { isLive: false, liveDraft: '', lastWrite: CloudStore.timestamp() };
+    if (retry) {
+      // Do not recreate an unpublished book or stop a newer broadcast.
+      await db.runTransaction(async tx => {
+        const current = (await tx.get(ref)).data();
+        if (current?.isLive && (current.updatedAt?.toMillis?.() ?? 0) <= revision) {
+          tx.update(ref, offAir);
+        }
+      });
+    } else {
+      await ref.update(offAir);
+    }
+    const key = stationStopKey(uid);
+    const stops = SafeStorage.getJSON(key, {});
+    if (stops[id] === revision) {
+      delete stops[id];
+      if (Object.keys(stops).length) SafeStorage.setItem(key, stops);
+      else SafeStorage.removeItem(key);
+    }
+    return true;
   });
-  if (publishedBooks.length > 0) saveStorage(false);
 }
 
-function hasActiveStationBroadcast() {
-  return getPublishedBooks().length > 0;
+function endStationStreams(books) {
+  const live = books.filter(book => book.stationPublished && book.stationLive);
+  if (!live.length || !db || !currentUser || requiresEmailVerification()) return;
+  const uid = currentUser.uid;
+  const key = stationStopKey(uid);
+  const stops = SafeStorage.getJSON(key, {});
+  for (const book of live) {
+    book.stationLive = false;
+    stops[book.id] = stationBaselines.get(book.id)?.updatedAt?.toMillis?.() ?? Date.now();
+  }
+  SafeStorage.setItem(key, stops);
+  if (navigator.onLine) {
+    for (const { id } of live) queueStationStop(uid, id, stops[id]);
+  }
+  updateStationControls();
 }
 
 function formatStationDate(value) {
@@ -2708,6 +2976,93 @@ function setupStationHomeFloatingMenu(docs, displaySettings) {
   };
 }
 
+const STATION_RANGE = 20;
+let stationRangeCache = null;
+
+async function readStationRange(bookId, data, start) {
+  const index = stationIndex(data).slice(start, start + STATION_RANGE);
+  if (!data.pageIndex || !index.length) return index;
+  const snapshot = await db.collection('station').doc(bookId).collection('pages')
+    .where(firebase.firestore.FieldPath.documentId(), 'in', index.map(entry => entry.pageId))
+    .get(CloudStore.server);
+  const docs = new Map(snapshot.docs.map(doc => [doc.id, doc]));
+  return Promise.all(index.map(async entry => {
+    const doc = docs.get(entry.pageId);
+    if (!doc || doc.data().ownerUid !== data.ownerUid || doc.data().isGuest !== data.isGuest ||
+        doc.data().number !== entry.number) throw new Error('Station pages changed. Reload to retry.');
+    return { ...entry, ...await CloudStore.readPage(doc) };
+  }));
+}
+
+// A range is requested only when one of its sections enters the reader.
+// Reuse the result across display changes and draft-only metadata snapshots.
+function stationLoader(bookId, data, displaySettings, manuscript) {
+  if (stationRangeCache?.bookId !== bookId || !data.updatedAt?.isEqual?.(stationRangeCache?.updatedAt)) {
+    stationRangeCache = { bookId, updatedAt: data.updatedAt, ranges: new Map() };
+  }
+  const { ranges } = stationRangeCache;
+  const sections = manuscript.querySelectorAll('.station-page');
+  const pending = new Set();
+  return async (index, onLoad) => {
+    const start = Math.floor(index / STATION_RANGE) * STATION_RANGE;
+    if (pending.has(start)) return;
+    pending.add(start);
+    try {
+      if (!ranges.has(start)) ranges.set(start, readStationRange(bookId, data, start));
+      const pages = await ranges.get(start);
+      if (!manuscript.isConnected) return;
+      const anchor = sections[index];
+      const top = anchor.getBoundingClientRect().top;
+      pages.forEach((page, offset) => {
+        const section = sections[start + offset];
+        const ink = section.querySelector('.station-ink');
+        const ghost = ink.querySelector('.station-live-draft');
+        ink.replaceChildren();
+        renderStationInk(ink, page, displaySettings);
+        if (ghost) ink.appendChild(ghost);
+        section.style.minHeight = '';
+        delete section.dataset.loading;
+      });
+      DOM.stationRoot.scrollTop += anchor.getBoundingClientRect().top - top;
+      onLoad();
+    } catch (error) {
+      pending.delete(start);
+      ranges.delete(start);
+      sections[index].querySelector('.station-ink').textContent = 'Could not load page. Reload to retry.';
+      console.warn('[Station] Page load failed', error);
+    }
+  };
+}
+
+function renderStationInk(ink, page, displaySettings) {
+  const chunks = page.chunks || [];
+  chunks.forEach(chunk => {
+    const timestamp = chunk.timestamp;
+    if (displaySettings.showTimestamps) {
+      const row = document.createElement('div');
+      row.className = 'ink-chunk-row';
+
+      const timestampSpan = document.createElement('span');
+      const timeStr = formatChunkTime(timestamp);
+      timestampSpan.className = timeStr ? 'commit-timestamp' : 'commit-timestamp muted';
+      timestampSpan.textContent = timeStr || '—';
+      if (timestamp) timestampSpan.title = `Committed at ${new Date(timestamp).toLocaleString()}`;
+      row.appendChild(timestampSpan);
+
+      const textSpan = document.createElement('span');
+      textSpan.className = 'ink-chunk';
+      textSpan.textContent = chunk.text || '';
+      row.appendChild(textSpan);
+      ink.appendChild(row);
+      return;
+    }
+    const span = document.createElement('span');
+    span.className = 'ink-chunk';
+    span.textContent = chunk.text || '';
+    ink.appendChild(span);
+  });
+}
+
 function renderStationDocument(data, bookId = null) {
   if (!DOM.stationContent) return;
   if (stationFloatingMenuCleanup) stationFloatingMenuCleanup();
@@ -2761,7 +3116,7 @@ function renderStationDocument(data, bookId = null) {
   manuscript.className = `station-manuscript timestamp-layout${displaySettings.showTimestamps ? ' has-timestamps' : ''}`;
   let lastInk = null;
 
-  (data.pages || []).forEach((page, pIdx) => {
+  stationIndex(data).forEach((page, pIdx) => {
     const pageSection = document.createElement('section');
     pageSection.className = 'station-page';
     pageSection.id = `station-page-${page.number}`;
@@ -2817,32 +3172,11 @@ function renderStationDocument(data, bookId = null) {
     ink.className = `station-ink timestamp-layout${displaySettings.showTimestamps ? ' has-timestamps' : ''}`;
     lastInk = ink;
 
-    const chunks = page.chunks || [];
-    chunks.forEach(chunk => {
-      const timestamp = chunk.timestamp;
-      if (displaySettings.showTimestamps) {
-        const row = document.createElement('div');
-        row.className = 'ink-chunk-row';
-
-        const timestampSpan = document.createElement('span');
-        const timeStr = formatChunkTime(timestamp);
-        timestampSpan.className = timeStr ? 'commit-timestamp' : 'commit-timestamp muted';
-        timestampSpan.textContent = timeStr || '—';
-        if (timestamp) timestampSpan.title = `Committed at ${new Date(timestamp).toLocaleString()}`;
-        row.appendChild(timestampSpan);
-
-        const textSpan = document.createElement('span');
-        textSpan.className = 'ink-chunk';
-        textSpan.textContent = chunk.text || '';
-        row.appendChild(textSpan);
-        ink.appendChild(row);
-        return;
-      }
-      const span = document.createElement('span');
-      span.className = 'ink-chunk';
-      span.textContent = chunk.text || '';
-      ink.appendChild(span);
-    });
+    if (data.pageIndex) {
+      pageSection.dataset.loading = 'true';
+      pageSection.style.minHeight = '75vh';
+      ink.textContent = 'Loading…';
+    } else renderStationInk(ink, page, displaySettings);
 
     pageSection.appendChild(ink);
     manuscript.appendChild(pageSection);
@@ -2858,43 +3192,13 @@ function renderStationDocument(data, bookId = null) {
     else manuscript.appendChild(ghost);
   }
   DOM.stationContent.appendChild(manuscript);
-  setupStationFloatingMenu(data, displaySettings, unreadInfo);
-
   const route = getStationRoute();
-  if (route && route.jumpToUnread) {
-    const scrollToUnread = () => {
-      const targetPage = (data.pages && unreadInfo && unreadInfo.firstUnreadPageIndex >= 0)
-        ? data.pages[unreadInfo.firstUnreadPageIndex]
-        : null;
-      const targetNum = (targetPage && targetPage.number != null)
-        ? targetPage.number
-        : (unreadInfo && unreadInfo.firstUnreadPageIndex >= 0 ? unreadInfo.firstUnreadPageIndex + 1 : 1);
-      const unreadEl = document.getElementById('station-first-unread') || document.getElementById(`station-page-${targetNum}`);
-      if (unreadEl) {
-        unreadEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
-    };
-    requestAnimationFrame(() => {
-      scrollToUnread();
-      setTimeout(scrollToUnread, 120);
-    });
-  } else {
-    const targetPageNum = route && route.page ? parseInt(route.page, 10) : null;
-    if (targetPageNum) {
-      const scrollToTarget = () => {
-        const targetEl = document.getElementById(`station-page-${targetPageNum}`);
-        if (targetEl) {
-          targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
-      };
-      requestAnimationFrame(() => {
-        scrollToTarget();
-        setTimeout(scrollToTarget, 100);
-      });
-    } else if (shouldFollowStation) {
-      requestAnimationFrame(() => scrollStationToBottom(true));
-    }
-  }
+  const target = route?.jumpToUnread
+    ? document.getElementById('station-first-unread')
+    : document.getElementById('station-page-' + parseInt(route?.page, 10));
+  if (target) target.scrollIntoView({ block: 'start', behavior: 'instant' });
+  else if (shouldFollowStation) DOM.stationRoot.scrollTop = DOM.stationRoot.scrollHeight;
+  setupStationFloatingMenu(data, displaySettings, unreadInfo, stationLoader(bookId, data, displaySettings, manuscript));
   if (bookId) document.title = `${data.title || 'Station'} · Note to Self`;
 }
 
@@ -2960,7 +3264,7 @@ function renderStationHome(docs) {
     metaContainer.className = 'station-card-meta-row';
     const meta = document.createElement('span');
     meta.className = 'station-card-meta';
-    const totalPages = (data.pages || []).length;
+    const totalPages = stationIndex(data).length;
     const newPages = Number(data.lastUpdateAddedPages) || 0;
     meta.textContent = data.isLive
       ? `${totalPages} page${totalPages === 1 ? '' : 's'} · live now`
@@ -3055,7 +3359,7 @@ function renderStationHome(docs) {
     contentsList.className = 'station-contents-list';
     contentsList.setAttribute('role', 'list');
 
-    const pages = data.pages || [];
+    const pages = stationIndex(data);
     if (pages.length === 0) {
       const emptyRow = document.createElement('div');
       emptyRow.className = 'station-contents-empty';
@@ -3099,7 +3403,7 @@ function renderStationHome(docs) {
 
         const wordsSpan = document.createElement('span');
         wordsSpan.className = 'station-content-row-words';
-        const wordCount = PageWordCountCache.get(page);
+        const wordCount = page.wordCount ?? PageWordCountCache.get(page);
         wordsSpan.textContent = `${wordCount.toLocaleString()} word${wordCount === 1 ? '' : 's'}`;
 
         const arrowSpan = document.createElement('span');
@@ -3356,7 +3660,7 @@ function renderStationAdmin(snapshotDocs = [], chatSnapshotDocs = [], exportDocs
         const stationName = typeof data.stationName === 'string' ? data.stationName.trim() : '';
         identity.textContent = stationName ? `${stationName} — ${data.title || 'Untitled'}` : (data.title || 'Untitled');
         const meta = document.createElement('span');
-        meta.textContent = `${(data.pages || []).length} page${(data.pages || []).length === 1 ? '' : 's'} · updated ${formatStationDate(data.updatedAt)} · ${String(data.ownerUid || '').slice(0, 8)}`;
+        meta.textContent = `${stationIndex(data).length} page${stationIndex(data).length === 1 ? '' : 's'} · updated ${formatStationDate(data.updatedAt)} · ${String(data.ownerUid || '').slice(0, 8)}`;
         info.append(identity, meta);
         const actions = document.createElement('div');
         actions.className = 'station-admin-actions';
@@ -3374,7 +3678,7 @@ function renderStationAdmin(snapshotDocs = [], chatSnapshotDocs = [], exportDocs
         unpublish.textContent = 'Unpublish';
         unpublish.onclick = () => {
           if (confirm(`Unpublish "${data.title || 'Untitled'}" from the Station?`)) {
-            db.collection('station').doc(doc.id).delete();
+            deleteStationSnapshot({ id: doc.id, stationPublished: true });
           }
         };
         const view = document.createElement('a');
@@ -3697,6 +4001,7 @@ function subscribeToStationRoute() {
   const route = getStationRoute();
   if (!route) return;
   if (stationUnsubscribe) stationUnsubscribe();
+  stationRangeCache = null;
   if (route.bookId) {
     stationUnsubscribe = db.collection('station').doc(route.bookId).onSnapshot(doc => {
       renderStationDocument(doc.exists ? doc.data() : null, route.bookId);
@@ -3705,7 +4010,7 @@ function subscribeToStationRoute() {
     stationUnsubscribe = db.collection('station').orderBy('isLive', 'desc').orderBy('updatedAt', 'desc').onSnapshot(snapshot => {
       renderStationHome(snapshot.docs);
     }, () => {
-      db.collection('station').orderBy('updatedAt', 'desc').onSnapshot(snapshot => renderStationHome(snapshot.docs), () => renderStationHome([]));
+      stationUnsubscribe = db.collection('station').orderBy('updatedAt', 'desc').onSnapshot(snapshot => renderStationHome(snapshot.docs), () => renderStationHome([]));
     });
   }
 }
@@ -4341,7 +4646,7 @@ function loadStorage() {
   }
 
   // 5. Asynchronously hydrate from IndexedDB & migrate legacy localStorage to IndexedDB
-  hydrateAndMigrateFromIndexedDB();
+  storageHydration = hydrateAndMigrateFromIndexedDB();
 }
 
 async function hydrateAndMigrateFromIndexedDB() {
@@ -4357,7 +4662,9 @@ async function hydrateAndMigrateFromIndexedDB() {
     // A. Handle document books from IndexedDB
     if (namespace !== activeStorageNamespace) return;
     if (idbBooks && Array.isArray(idbBooks) && idbBooks.length > 0) {
-      const { books, modified } = migrateBooksSchema(idbBooks);
+      const { books, modified } = namespace.startsWith('user:')
+        ? { books: idbBooks.map(libraryBook), modified: false }
+        : migrateBooksSchema(idbBooks);
       state.books = books;
       if (modified) {
         idbSet(getStorageKey('typewriter_books'), state.books);
@@ -4434,7 +4741,10 @@ function flushIndexedDBSaveSync() {
   return idbSet(getStorageKey('typewriter_books'), state.books);
 }
 
-function switchStorageNamespace(namespace, hydrate) {
+function switchStorageNamespace(namespace) {
+  if (idbSavePending && activeStorageNamespace.startsWith('user:')) flushIndexedDBSaveSync();
+  firestoreUnsubscribe?.();
+  firestoreUnsubscribe = null;
   if (idbSaveTimer) {
     clearTimeout(idbSaveTimer);
     idbSaveTimer = null;
@@ -4452,18 +4762,13 @@ function switchStorageNamespace(namespace, hydrate) {
     stationDraftTimeout = null;
   }
   idbSavePending = false;
-  pendingRemoteSnapshot = null;
-  localClientWriteId = null;
-  initialSnapshotReceived = false;
-  hasDeferredPushBeforeInitialSnapshot = false;
-  lastKnownCloudData = null;
   activeStorageNamespace = namespace;
   state.books = [];
   state.activeBookId = null;
   state.currentPageId = null;
   state.buffer = '';
-  if (hydrate) hydrateAndMigrateFromIndexedDB();
-  else if (namespace === 'signed-out') loadStorage();
+  if (namespace === 'signed-out') loadStorage();
+  else storageHydration = hydrateAndMigrateFromIndexedDB();
   renderAll();
 }
 
@@ -4482,7 +4787,7 @@ function saveStorage(syncCloud = true, immediateDisk = false, userIntentReset = 
     }
 
     // Persist full manuscript document tree to IndexedDB
-    if (immediateDisk) {
+    if (immediateDisk || (firestoreSession && (!navigator.onLine || state.settings.offlineMode))) {
       flushIndexedDBSaveSync();
     } else {
       scheduleIndexedDBSave();
@@ -4496,7 +4801,7 @@ function saveStorage(syncCloud = true, immediateDisk = false, userIntentReset = 
   }
 
   const stationBook = getActiveBook();
-  if (stationBook && stationBook.stationPublished && stationBook.stationLive) {
+  if (syncCloud && stationBook && stationBook.stationPublished && stationBook.stationLive) {
     scheduleStationPush(stationBook, {
       liveDraft: stationBook.stationLive && DOM.draftInput ? DOM.draftInput.value : ''
     }, 1200);
@@ -4610,19 +4915,7 @@ function createSafetyBackupForBook(book, reason = 'Deleted Book') {
     });
   }
 
-  // 4. Firestore safety backup if authorized
-  if (db && currentUser && !isAnonymousUser()) {
-    db.collection("users").doc(currentUser.uid).collection("safety_backups").add({
-      type: 'single_book',
-      reason: reason,
-      title: book.title,
-      stats: stats,
-      book: migratedBook,
-      version: CURRENT_SCHEMA_VERSION,
-      schemaVersion: CURRENT_SCHEMA_VERSION,
-      createdAt: firebase.firestore.FieldValue.serverTimestamp()
-    }).catch(e => console.warn("Firestore safety backup error:", e));
-  }
+  backupIfVerified([migratedBook], 'single_book', reason);
 }
 
 function createSafetyBackupForReset(books, settings, reason = 'Full Studio Reset') {
@@ -4691,90 +4984,36 @@ function createSafetyBackupForReset(books, settings, reason = 'Full Studio Reset
     }).catch(err => console.warn("Drive reset safety backup error:", err));
   }
 
-  // 4. Firestore safety backup if authorized
-  if (db && currentUser && !isAnonymousUser()) {
-    db.collection("users").doc(currentUser.uid).collection("safety_backups").add({
-      type: 'full_reset',
-      reason: reason,
-      totalBooks: migratedBooks.length,
-      stats: { words: totalWords, pages: totalPages },
-      books: migratedBooks,
-      version: CURRENT_SCHEMA_VERSION,
-      schemaVersion: CURRENT_SCHEMA_VERSION,
-      clientTimestamp: Date.now(),
-      createdAt: firebase.firestore.FieldValue.serverTimestamp()
-    }).catch(e => console.warn("Firestore reset safety backup error:", e));
-  }
+  backupIfVerified(migratedBooks, 'full_reset', reason);
+}
+
+function writeCloudBackup(user, books, type, reason) {
+  return CloudStore.backup(db, user, books, {
+    type, reason, settings: { ...state.settings }, version: CURRENT_SCHEMA_VERSION,
+    schemaVersion: CURRENT_SCHEMA_VERSION
+  });
+}
+
+function backupIfVerified(books, type, reason) {
+  if (!firestoreSession?.ready || firestoreSession.future || state.settings.offlineMode || !navigator.onLine) return;
+  writeCloudBackup(firestoreSession.ref, books, type, reason)
+    .catch(error => console.warn('[CloudBackup] Safety backup failed', error));
 }
 
 async function checkAndPerformDailyCloudBackup() {
-  if (!db || !currentUser || isAnonymousUser() || requiresEmailVerification()) return;
-  if (isLocalEmptyOrDefault(state.books)) return;
-
-  const LAST_BACKUP_KEY = 'typewriter_last_cloud_backup_time';
-  const lastBackupTime = Number(SafeStorage.getItem(LAST_BACKUP_KEY) || 0);
-  const now = Date.now();
-  const ONE_DAY = 24 * 60 * 60 * 1000;
-
-  if (now - lastBackupTime < ONE_DAY) {
-    return;
-  }
-
+  const session = firestoreSession;
+  if (!session?.ready || session.future || session.backingUp || isLocalEmptyOrDefault()) return;
+  const key = getStorageKey('typewriter_last_cloud_backup_time');
+  if (Date.now() - Number(SafeStorage.getItem(key, 0)) < 86400000) return;
+  session.backingUp = true;
   try {
-    const { books: migratedBooks } = migrateBooksSchema(state.books);
-    const migratedSettings = migrateSettingsSchema(state.settings);
-
-    let totalWords = 0;
-    let totalPages = 0;
-    migratedBooks.forEach(b => {
-      const s = calculateBookStats(b);
-      totalWords += s.words;
-      totalPages += s.pages;
-    });
-
-    const nowIso = new Date().toISOString();
-    const backupDoc = {
-      type: 'auto_daily',
-      reason: 'Automatic daily backup',
-      backupDate: nowIso,
-      totalBooks: migratedBooks.length,
-      stats: { words: totalWords, pages: totalPages, books: migratedBooks.length },
-      books: JSON.parse(JSON.stringify(migratedBooks)),
-      settings: { ...migratedSettings },
-      version: CURRENT_SCHEMA_VERSION,
-      schemaVersion: CURRENT_SCHEMA_VERSION,
-      clientTimestamp: Date.now(),
-      createdAt: firebase.firestore.FieldValue.serverTimestamp()
-    };
-
-    const payloadSize = estimatePayloadByteSize(backupDoc);
-    const MAX_FIRESTORE_SIZE = 900 * 1024; // 900 KB threshold
-
-    if (payloadSize > MAX_FIRESTORE_SIZE) {
-      console.warn(`[CloudBackup] Automatic daily backup size (${Math.round(payloadSize / 1024)} KB) exceeds Firestore limit. Skipping Firestore backup and using Drive sync.`);
-      if (googleAccessToken) {
-        saveBackupToDrive().catch(() => {});
-      }
-      SafeStorage.setItem(LAST_BACKUP_KEY, now.toString());
-      return;
-    }
-
-    const backupsRef = db.collection("users").doc(currentUser.uid).collection("safety_backups");
-    await backupsRef.add(backupDoc);
-    SafeStorage.setItem(LAST_BACKUP_KEY, now.toString());
-
-    // Retention: keep 10 most recent safety_backups docs per user; delete older ones
-    const snapshot = await backupsRef.orderBy("clientTimestamp", "desc").get();
-    if (snapshot.docs.length > 10) {
-      const batch = db.batch();
-      for (let i = 10; i < snapshot.docs.length; i++) {
-        batch.delete(snapshot.docs[i].ref);
-      }
-      await batch.commit();
-    }
-    console.log("[CloudBackup] Automatic daily cloud safety backup successfully created.");
-  } catch (err) {
-    console.warn("[CloudBackup] Error creating automatic daily cloud safety backup:", err);
+    checkCloud(session);
+    await writeCloudBackup(session.ref, state.books, 'auto_daily', 'Automatic daily backup');
+    SafeStorage.setItem(key, String(Date.now()));
+  } catch (error) {
+    console.warn('[CloudBackup] Daily backup failed', error);
+  } finally {
+    session.backingUp = false;
   }
 }
 
@@ -4791,8 +5030,8 @@ async function fetchAndRenderCloudSafetyBackups() {
   }
 
   try {
-    const snapshot = await db.collection("users").doc(currentUser.uid).collection("safety_backups").orderBy("clientTimestamp", "desc").limit(10).get();
-    if (snapshot.empty) {
+    const backups = await CloudStore.listBackups(db.collection('users').doc(currentUser.uid));
+    if (!backups.length) {
       cloudEmptyEl.classList.remove('hidden');
       cloudListEl.classList.add('hidden');
       cloudListEl.innerHTML = '';
@@ -4803,10 +5042,10 @@ async function fetchAndRenderCloudSafetyBackups() {
     cloudListEl.classList.remove('hidden');
     cloudListEl.innerHTML = '';
 
-    snapshot.docs.forEach(docSnap => {
+    backups.slice(0, 10).forEach(docSnap => {
       const data = docSnap.data();
       const docId = docSnap.id;
-      const books = data.books || [];
+      const books = data.books || (data.book ? [data.book] : []);
       let words = data.stats?.words || 0;
       let pages = data.stats?.pages || 0;
       if (!words && books.length > 0) {
@@ -4819,7 +5058,7 @@ async function fetchAndRenderCloudSafetyBackups() {
       const dateObj = data.clientTimestamp ? new Date(data.clientTimestamp) : (data.backupDate ? new Date(data.backupDate) : new Date());
       const dateFormatted = isNaN(dateObj.getTime()) ? 'Recent' : dateObj.toLocaleDateString() + ' ' + dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       const reason = data.reason || 'Automatic daily backup';
-      const booksCount = books.length;
+      const booksCount = data.totalBooks ?? books.length;
       const subtext = `${dateFormatted} • ${reason} • ${booksCount} book${booksCount === 1 ? '' : 's'} • ${words.toLocaleString()} words`;
 
       const li = document.createElement('li');
@@ -4839,8 +5078,13 @@ async function fetchAndRenderCloudSafetyBackups() {
         </div>
       `;
 
-      li.querySelector('.btn-inspect-cloud').onclick = () => {
-        openBackupInspectModal(data, `Cloud Backup (${dateFormatted})`);
+      li.querySelector('.btn-inspect-cloud').onclick = async () => {
+        try {
+          const payload = await CloudStore.restore(docSnap);
+          openBackupInspectModal(payload, `Cloud Backup (${dateFormatted})`, true);
+        } catch (error) {
+          showToast('Could not restore backup. ' + error.message);
+        }
       };
 
       cloudListEl.appendChild(li);
@@ -4895,9 +5139,9 @@ async function fetchAndRenderStationBackups() {
       const bookId = docSnap.id;
       const title = data.title || 'Untitled Manuscript';
       const stationName = data.stationName || '';
-      const pages = data.pages || [];
+      const pages = stationIndex(data);
       const isLive = data.isLive === true;
-      let totalWords = 0;
+      let totalWords = data.wordCount || 0;
       pages.forEach(p => {
         if (Array.isArray(p.chunks)) {
           p.chunks.forEach(c => {
@@ -4926,8 +5170,16 @@ async function fetchAndRenderStationBackups() {
         </div>
       `;
 
-      li.querySelector('.btn-restore-station').onclick = () => {
-        restoreBookFromStation(bookId, data);
+      li.querySelector('.btn-restore-station').onclick = async () => {
+        try {
+          const pages = [];
+          for (let i = 0; i < stationIndex(data).length; i += STATION_RANGE) {
+            pages.push(...await readStationRange(bookId, data, i));
+          }
+          restoreBookFromStation(bookId, { ...data, pages });
+        } catch (error) {
+          showToast('Could not restore Station. ' + error.message);
+        }
       };
 
       listEl.appendChild(li);
@@ -4945,7 +5197,7 @@ function restoreBookFromStation(bookId, stationData) {
   const rawPages = stationData.pages || [];
 
   const rebuiltPages = rawPages.map((sp, idx) => ({
-    id: 'page_' + (sp.number || (idx + 1)) + '_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
+    id: sp.pageId || 'page_' + (sp.number || (idx + 1)) + '_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
     number: sp.number || (idx + 1),
     description: '',
     tags: [],
@@ -5235,9 +5487,10 @@ function scanBackupPayload(payload) {
   };
 }
 
-function openBackupInspectModal(rawPayload, sourceLabel = 'Local File') {
+function openBackupInspectModal(rawPayload, sourceLabel = 'Local File', cloud = false) {
   // Always migrate incoming backup payload to current schema before inspecting or restoring
   const payload = migratePayloadToLatest(rawPayload);
+  if (cloud) payload.books = rawPayload.books.map(libraryBook);
   const scan = scanBackupPayload(payload);
   if (!scan) {
     alert("Invalid backup file: The selected file does not contain a valid Note to Self book library.");
@@ -6811,6 +7064,7 @@ function renameCurrentBook() {
   const newTitle = prompt("Rename this book slot:", book.title);
   if (newTitle && newTitle.trim()) {
     book.title = newTitle.trim();
+    book.updatedAt = Date.now();
     saveStorage();
     renderAll();
     showToast(`Renamed to "${book.title}"`);
@@ -6829,12 +7083,12 @@ function deleteCurrentBook() {
   if (confirm(`Delete "${book.title}"?\n\n(A safety backup will automatically be saved and downloaded to your files in case this was an accident.)`)) {
     // Automatically create safety backup
     createSafetyBackupForBook(book, 'Deleted Book');
-    deleteStationSnapshot(book);
+    endStationStreams([book]);
 
     state.books = state.books.filter(b => b.id !== book.id);
     state.activeBookId = state.books[0].id;
     const newActive = getActiveBook();
-    state.currentPageId = newActive.pages[newActive.pages.length - 1].id;
+    state.currentPageId = newActive.pages.at(-1)?.id || null;
     saveStorage();
     renderAll();
     showToast(`Deleted "${book.title}". Safety backup auto-saved & downloaded.`);
@@ -6865,7 +7119,11 @@ function createNewPage(showNotification = true) {
   };
 
   const current = getCurrentPage();
-  if (current) current.locked = true;
+  if (current) {
+    current.locked = true;
+    current.updatedAt = Date.now();
+  }
+  book.updatedAt = Date.now();
 
   book.pages.push(newPage);
   state.currentPageId = newPage.id;
@@ -7326,9 +7584,11 @@ function commitDraft() {
       timestamp: timestamp
     };
     activePage.chunks.push(newChunk);
+    activePage.updatedAt = Date.now();
     PageWordCountCache.invalidate(activePage.id);
     const activeBook = getActiveBook();
     FinishProjectionCache.invalidate(activeBook.id);
+    activeBook.updatedAt = activePage.updatedAt;
     const previousBestWpm = activeBook.bestWpm || 0;
     if (commitWPM > 0 && commitWPM > previousBestWpm) {
       activeBook.bestWpm = commitWPM;
@@ -7682,6 +7942,7 @@ function savePageDescModal() {
     return;
   }
 
+  book.updatedAt = page.updatedAt = Date.now();
   const val = DOM.inputPageDesc ? DOM.inputPageDesc.value.trim() : '';
   if (val) {
     page.description = val;
@@ -7710,6 +7971,7 @@ function clearPageDescModal() {
   const page = book.pages.find(p => p.id === targetPageDescId);
   if (page) {
     delete page.description;
+    book.updatedAt = page.updatedAt = Date.now();
     saveStorage();
     renderSidebarPages();
     renderActivePage(false);
@@ -8189,11 +8451,6 @@ function renderActivePage(lastChunkIsNew = false) {
             if (DOM.writingSurface) {
               scrollToPageBottom(true);
             }
-            if (pendingRemoteSnapshot) {
-              const pending = pendingRemoteSnapshot;
-              pendingRemoteSnapshot = null;
-              applyRemoteSnapshot(pending);
-            }
             if (wpm > 0) {
               const speedTag = replaySpeed > 1 ? ` (${replaySpeed}x replay)` : '';
               showToast(`⚡ Committed at ${wpm} WPM!${speedTag}`);
@@ -8227,11 +8484,6 @@ function renderActivePage(lastChunkIsNew = false) {
             playCarriageReturnBell();
             if (DOM.writingSurface) {
               scrollToPageBottom(true);
-            }
-            if (pendingRemoteSnapshot) {
-              const pending = pendingRemoteSnapshot;
-              pendingRemoteSnapshot = null;
-              applyRemoteSnapshot(pending);
             }
             if (wpm > 0) {
               const speedTag = replaySpeed > 1 ? ` (${replaySpeed}x replay)` : '';
@@ -9964,10 +10216,16 @@ function setupEventListeners() {
   // Network Online / Offline Events
   window.addEventListener('online', () => {
     updateNetworkStatus(true);
-    showToast("Back online. Cloud sync active.");
+    if (firestoreSession) syncToFirestore();
+    retryStationWrites();
+    showToast("Back online.");
   });
   window.addEventListener('offline', () => {
     updateNetworkStatus(false);
+    if (firestoreSession) {
+      firestoreSession.ready = false;
+      setSyncStatus('☁️ Offline — saved locally');
+    }
     showToast("Offline mode. Auto-saving to local disk.");
   });
 
@@ -10007,11 +10265,11 @@ function setupEventListeners() {
       if (confirm("Reset all books, pages, and preferences?\n\n(An automatic safety backup of ALL your manuscripts will be created and downloaded first in case this was an accident.)")) {
         // Automatically back up all manuscripts before resetting
         createSafetyBackupForReset(state.books, state.settings, 'Full Studio Reset');
-        state.books.forEach(book => deleteStationSnapshot(book));
 
         // Retain safety archive and reset other items
         const preservedArchive = [...memorySafetyArchive];
         SafeStorage.clear();
+        endStationStreams(state.books);
 
         if (firestoreSyncTimeout) {
           clearTimeout(firestoreSyncTimeout);
@@ -10463,17 +10721,12 @@ function init() {
   // Register PWA Service Worker with in-app update notification listeners
   initServiceWorkerLifecycle();
 
-  // Ensure all options and manuscripts are preserved when exiting
-  window.addEventListener('beforeunload', (event) => {
-    saveStorage(false);
-    if (hasActiveStationBroadcast()) {
-      event.preventDefault();
-      event.returnValue = "You're still live on the Station. Unpublish and stop the stream?";
-    }
-  });
+  // beforeunload is cancellable. Wait for pagehide to end live streams.
   window.addEventListener('pagehide', () => {
-    if (hasActiveStationBroadcast()) stopStationBeforeWindowClose();
-    saveStorage(false);
+    clearTimeout(stationPushTimeout);
+    clearTimeout(stationDraftTimeout);
+    endStationStreams(state.books);
+    saveStorage(false, Boolean(firestoreSession));
   });
 
   // Focus drafting input on start
