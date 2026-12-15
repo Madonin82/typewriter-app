@@ -226,6 +226,27 @@ const CloudStore = (() => {
     }
   }
 
+  // A second publisher can advance the index after preflight. Bind each
+  // bounded batch to the exact Station snapshot that the editor checked.
+  async function publish(db, snapshot, groups, removed, check) {
+    for (const ops of batches(groups)) {
+      await db.runTransaction(async tx => {
+        const current = await tx.get(snapshot.ref);
+        if (!snapshot.isEqual(current)) throw new Error('Station changed during publication. Retry the update.');
+        // An interrupted push can also leave a newer body under the old index.
+        for (const { ref, data } of ops) {
+          if (data || ref.parent.id !== 'pages') continue;
+          const page = await tx.get(ref);
+          if (!page.exists || hash(page.data()) !== removed.get(ref.id)?.hash) {
+            throw new Error('Station page changed. Check Safety Archive before updating.');
+          }
+        }
+        check();
+        apply(tx, ops);
+      });
+    }
+  }
+
   function pageOps(ref, page, oldCount = 0) {
     const { body, parts } = page ? encodePage(page) : { body: null, parts: [] };
     const partRef = i => ref.collection('parts').doc(String(i));
@@ -384,7 +405,7 @@ const CloudStore = (() => {
 
   return {
     migrate, server, timestamp, checkVersion, estimatePayloadByteSize, hash, readPage, words, metadata, byId,
-    baseline, changed, mergeBook, readBook, commit,
+    baseline, changed, mergeBook, readBook, commit, publish,
     pageOps, bookOps, deleteTree, listBackups, backup, restore
   };
 })();

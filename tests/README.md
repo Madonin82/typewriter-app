@@ -33,5 +33,10 @@ Pass one or more test names to run a subset, for example `node tests/firestore.c
 | stationAdmin | 4, 12, 15, 16 | Overflow, admin edits, owner stamps, admin listing, cleanup |
 | stationPagehide | Review fix 1 | Captured metadata-only write, offline reload and reconnect, intact live and non-live publications after private deletion and reset |
 | stationEmpty | Review fix 2 | Zero counts, empty index, public reader without page requests, reload and manual unpublish |
+| idbRecovery | Closed connections | Close before local save, read, removal and checkpoint. Check stored manuscript and baseline, status, version upgrade and retry limit without reloading |
+| stationLegacyRecovery | Inline Station | Migrate 461 private pages with 463 public pages, block stale pushes and use Safety Archive to recover. Inspect downloaded JSON before and after |
+| stationPageRecovery | Indexed Station | Repeat with page documents. Verify the index, every body, saved IDs, word counts and a safe update after reload |
+| localAhead | Private migration | Preserve 463 local pages over 461 legacy pages and protect a subsequent Station-only page in the same session |
+| stationRace | Concurrent publication | Advance the public revision between preflight and commit. Try equal counts with different IDs and matching IDs with newer text |
 
 The suite leaves production rules, Firebase Auth and GitHub Pages untouched. Production deployment is a separate reviewer step.

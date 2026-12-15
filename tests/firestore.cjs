@@ -725,6 +725,270 @@ async function stationEmpty() {
   console.log('PASS zero-page publish, empty reader, reload and explicit unpublish');
 }
 
+async function idbRecovery() {
+  const uid = 'reopen';
+  const writer = await device(uid, { books: [makeBook('local', 1)] });
+  await ready(writer, 1);
+  await writer.waitForFunction(() => localStorage.getItem(getStorageKey('typewriter_last_cloud_backup_time')));
+  // Explicit close() does not dispatch a close event. Each caller must handle a
+  // cached handle that starts throwing between acquisition and transaction().
+  const result = await writer.evaluate(async () => {
+    const books = getStorageKey('typewriter_books');
+    const close = async () => (await getIndexedDBInstance()).close();
+    const page = getActiveBook().pages[0];
+    page.chunks[0].text = 'saved after close';
+    page.updatedAt++;
+    await close();
+    const saved = await flushIndexedDBSaveSync();
+    await close();
+    const local = await idbGet(books);
+    await idbSet('temporary', true);
+    await close();
+    const removed = await idbRemove('temporary');
+    const gone = await idbGet('temporary', 'missing');
+    await close();
+    await executeFirestoreSync();
+    const status = syncStatusText;
+    const base = await idbGet(getStorageKey('firestore_baseline'));
+    const disk = await idbGet(books);
+    return {
+      saved, local: local?.[0].pages[0].chunks[0].text, removed, gone, status,
+      checkpoint: !!disk && !CloudStore.changed(sanitizeBooksForCloudSync(disk)[0], base?.get('local'))
+    };
+  });
+  assert.deepEqual(result, {
+    saved: true, local: 'saved after close', removed: true, gone: 'missing',
+    status: '☁️ Firestore Synced', checkpoint: true
+  });
+  const remote = await profile(uid).doc('users/reopen/books/local/pages/p0').get();
+  assert.equal(remote.data().chunks[0].text, 'saved after close');
+  assert.deepEqual(writer.pauses, []);
+
+  assert(await writer.evaluate(async () => {
+    const old = await getIndexedDBInstance();
+    old.close();
+    old.dispatchEvent(new Event('close'));
+    const fresh = await getIndexedDBInstance();
+    old.dispatchEvent(new Event('close'));
+    if (fresh === old || await getIndexedDBInstance() !== fresh) return false;
+    // A second client upgrades the database. The app must release its handle.
+    await new Promise((resolve, reject) => {
+      const req = indexedDB.open(fresh.name, fresh.version + 1);
+      req.onblocked = () => reject(new Error('upgrade blocked by stale connection'));
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => { req.result.close(); resolve(); };
+    });
+    return (await getIndexedDBInstance()).version === fresh.version + 1 &&
+      (await idbGet(getStorageKey('typewriter_books')))[0].pages[0].chunks[0].text === 'saved after close';
+  }));
+  assert.deepEqual(await writer.evaluate(async () => {
+    const original = IDBDatabase.prototype.transaction;
+    let attempts = 0;
+    IDBDatabase.prototype.transaction = function (...args) {
+      if (this.name !== IDB_DATABASE_NAME) return original.apply(this, args);
+      attempts++;
+      throw new DOMException('injected closed connection', 'InvalidStateError');
+    };
+    try {
+      return [await idbSet('fail', 1), attempts];
+    } finally {
+      IDBDatabase.prototype.transaction = original;
+    }
+  }), [false, 2]);
+  assert(await writer.evaluate(() => idbSet('next', true)));
+  await writer.close();
+  console.log('PASS closed IndexedDB handles, atomic checkpoint and sync without reload, version change and retry limit');
+}
+
+async function behindEditor(inline) {
+  const id = inline ? 'legacy-stream' : 'indexed-stream';
+  const uid = 'author-' + id;
+  const account = profile(uid);
+  const publication = account.doc('station/' + id);
+  const privateBook = account.doc('users/' + uid + '/books/' + id);
+  const journal = makeBook(id, 463, 'two words ');
+  journal.pages[461].chunks[0].text = 'penultimate entry';
+  journal.pages[462].chunks[0].text = 'newest entry';
+  const local = { ...journal, pages: journal.pages.slice(0, 461) };
+  await seed(uid, { books: [local], activeBookId: id });
+  const owner = { ownerUid: uid, isGuest: false };
+  const header = {
+    ...owner, title: journal.title, stationName: '', isLive: false, liveDraft: '',
+    updatedAt: new Date(), lastWrite: new Date(), lastUpdateAddedPages: 2
+  };
+  const pages = journal.pages.map(({ number, chunks }) => ({
+    number, chunks: chunks.map(({ text, timestamp }) => ({ text, timestamp }))
+  }));
+  // Repetition on the last shared page is intentional.
+  pages[460].chunks.push({ ...pages[460].chunks[0], timestamp: '2026-12-02T00:00:00Z' });
+  if (inline) {
+    await env.withSecurityRulesDisabled(context =>
+      context.firestore().doc(publication.path).set({ ...header, pages }));
+  } else {
+    const pageIndex = pages.map(({ number, chunks }, i) => ({
+      pageId: journal.pages[i].id, number, wordCount: chunks.length * 2, firstChunkAt: chunks[0].timestamp
+    }));
+    const batch = account.batch();
+    pageIndex.forEach(({ pageId, ...fields }, i) => {
+      batch.set(publication.collection('pages').doc(pageId), { ...owner, ...fields, chunks: pages[i].chunks });
+    });
+    batch.set(publication, { ...header, pageIndex, pageCount: 463, wordCount: 928 });
+    await batch.commit();
+  }
+  local.pages[0].description = 'private note';
+  local.pages[0].chunks.push({ id: 'mine', text: ' private revision', timestamp: 199 });
+  local.pages[0].updatedAt++;
+  const writer = await device(uid, { books: [local] });
+  await ready(writer, 1);
+  await writer.waitForFunction(() => getActiveBook().stationPublished);
+  assert.equal((await privateBook.get()).data().pageCount, 461);
+  const exportBook = async () => {
+    const download = writer.waitForEvent('download');
+    await writer.evaluate(() => exportManuscript('json'));
+    return JSON.parse(fs.readFileSync(await (await download).path(), 'utf8')).book;
+  };
+  assert.equal((await exportBook()).pages.length, 461);
+  assert.equal(await writer.evaluate(() => getBookTotalWordCount(getActiveBook())), 924);
+  const before = (await publication.get()).data();
+  const bodies = async () => (await publication.collection('pages').get()).docs.map(d => [d.id, d.data()]);
+  const original = await bodies();
+  writer.network.length = 0;
+  const pushed = await writer.evaluate(() => pushStationSnapshot(getActiveBook(), { isLive: false }));
+  const after = (await publication.get()).data();
+  assert.equal((after.pages || after.pageIndex).length, 463, 'a stale push truncated Station');
+  assert.equal(pushed, false);
+  assert.match(await writer.evaluate(() => stationWriteErrorMessage()), /Safety Archive.*merge/i);
+  assert.equal(await writer.evaluate(() => pushStationSnapshot(getActiveBook(), { publish: true })), false);
+  assert.equal(await writer.evaluate(() => {
+    toggleStationLive();
+    return stationJobs.get(getActiveBook().id);
+  }), false);
+  assert(!await writer.evaluate(() => getActiveBook().stationLive));
+  assert.deepEqual((await publication.get()).data(), before);
+  assert.deepEqual(await bodies(), original);
+
+  // Use the actual archive button and merge prompt, then download the export.
+  await writer.evaluate(() => openSafetyArchiveModal());
+  writer.once('dialog', dialog => dialog.accept('merge'));
+  await writer.locator('.btn-restore-station').click();
+  await writer.waitForFunction(() => getActiveBook().pages.length === 463 && syncStatusText.includes('Firestore Synced'));
+  const restored = await exportBook();
+  assert.equal(restored.pages.length, 463);
+  assert.equal(restored.pages[0].description, 'private note');
+  assert.equal(restored.pages[0].chunks[1].text, ' private revision');
+  assert.equal(restored.pages[460].chunks.length, 2);
+  assert.deepEqual(restored.pages.slice(-2).map(p => p.chunks[0].text), ['penultimate entry', 'newest entry']);
+  if (!inline) assert.deepEqual(restored.pages.slice(-2).map(p => p.id), ['p461', 'p462']);
+  assert.equal((await privateBook.get()).data().pageCount, 463);
+  assert.equal((await privateBook.get()).data().wordCount, 930);
+  assert.equal(await writer.evaluate(() => getBookTotalWordCount(getActiveBook())), 930);
+  assert.equal((await privateBook.collection('pages').get()).size, 463);
+  assert(!writer.network.some(r => r.includes('"writes"') && r.includes('documents/station/')));
+  await writer.reload();
+  await writer.evaluate(identity => login(identity), user(uid));
+  await ready(writer, 1);
+  await writer.waitForFunction(() => getActiveBook().stationPublished);
+  assert.equal(await writer.evaluate(() => getActiveBook().pages.at(-1).chunks[0].text), 'newest entry');
+  assert(await writer.evaluate(() => pushStationSnapshot(getActiveBook(), { isLive: false })));
+  assert.equal((await publication.get()).data().pageCount, 463);
+  assert.equal((await publication.collection('pages').get()).size, 463);
+  await writer.close();
+  console.log('PASS', id, '461-page migration and export, protected 463-page Station, merge, export, reload and safe update');
+}
+
+async function stationLegacyRecovery() { await behindEditor(true); }
+async function stationPageRecovery() { await behindEditor(false); }
+
+async function localAhead() {
+  const uid = 'durable-writer';
+  const journal = makeBook('durable-journal', 463);
+  await seed(uid, { books: [{ ...journal, pages: journal.pages.slice(0, 461) }] });
+  const writer = await device(uid, { books: [journal] });
+  await ready(writer, 1);
+  await writer.waitForFunction(() => localStorage.getItem(getStorageKey('typewriter_last_cloud_backup_time')));
+  const account = profile(uid);
+  const privateBook = account.doc('users/' + uid + '/books/' + journal.id);
+  assert.equal((await privateBook.get()).data().pageCount, 463);
+  assert.equal((await privateBook.collection('pages').get()).size, 463);
+  // A Station write can beat private sync even in the same tab. A rollback
+  // of that page cannot be treated as an intentional private deletion.
+  const result = await writer.evaluate(async page => {
+    const book = getActiveBook();
+    book.pages.at(-1).chunks.push({ id: 'extra', text: ' only on Station', timestamp: 205 });
+    book.pages.push(page);
+    const published = await pushStationSnapshot(book, { publish: true });
+    book.stationPublished = true;
+    book.pages.pop();
+    const stale = await pushStationSnapshot(book, { isLive: false });
+    // This time the missing page ID has a private checkpoint, but its newest
+    // committed text has only reached Station.
+    book.pages.pop();
+    book.pages.push(page);
+    const staleVersion = await pushStationSnapshot(book, { isLive: false });
+    return [published, stale, staleVersion];
+  }, makePage('pending', 464, 'only on air'));
+  assert.deepEqual(result, [true, false, false]);
+  const station = account.doc('station/' + journal.id);
+  assert.equal((await station.get()).data().pageCount, 464);
+  assert.equal((await station.collection('pages').doc('p462').get()).data().chunks[1].text, ' only on Station');
+  assert.equal((await station.collection('pages').doc('pending').get()).data().chunks[0].text, 'only on air');
+  await writer.close();
+  console.log('PASS 463 local vs 461 legacy migration, same-session protection of an unconfirmed Station-only page');
+}
+
+async function stationRace() {
+  const uid = 'concurrent-writer';
+  const journal = makeBook('race-book', 2);
+  const writer = await device(uid, { books: [journal] });
+  await ready(writer, 1);
+  await writer.waitForFunction(() => localStorage.getItem(getStorageKey('typewriter_last_cloud_backup_time')));
+  await writer.evaluate(() => publishActiveBook());
+  const other = profile(uid);
+  const publication = other.doc('station/race-book');
+  const first = (await publication.get()).data();
+  const pages = publication.collection('pages');
+  // A second device commits just after the first device checks its cached
+  // publication, before its local page removal reaches the server.
+  await writer.exposeFunction('advanceStation', async () => {
+    const entry = { number: 3, wordCount: 2, firstChunkAt: null };
+    const batch = other.batch();
+    batch.set(pages.doc('p2'), { ...entry, ownerUid: uid, isGuest: false,
+      chunks: [{ text: 'later page', timestamp: null }] });
+    batch.update(publication, {
+      pageIndex: [...first.pageIndex, { pageId: 'p2', ...entry }], wordCount: 6, pageCount: 3, updatedAt: new Date()
+    });
+    await batch.commit();
+  });
+  assert.equal(await writer.evaluate(async () => {
+    const run = db.runTransaction.bind(db);
+    db.runTransaction = async callback => {
+      db.runTransaction = run;
+      await window.advanceStation();
+      return run(callback);
+    };
+    const book = getActiveBook();
+    book.pages.pop();
+    return pushStationSnapshot(book, { isLive: false });
+  }), false);
+  const advanced = (await publication.get()).data();
+  assert.equal(advanced.pageCount, 3);
+  assert((await pages.doc('p1').get()).exists);
+  assert.equal((await pages.doc('p2').get()).data().chunks[0].text, 'later page');
+  // Neither equal counts with different IDs nor identical IDs with stale text
+  // make a replacement safe.
+  for (const id of ['different-id', 'p2']) {
+    assert.equal(await writer.evaluate(async pages => {
+      const book = getActiveBook();
+      book.pages = pages;
+      return pushStationSnapshot(book, { isLive: false });
+    }, [...journal.pages, makePage(id, 3, 'older page')]), false);
+  }
+  assert.deepEqual((await publication.get()).data(), advanced);
+  assert.equal((await pages.doc('p2').get()).data().chunks[0].text, 'later page');
+  await writer.close();
+  console.log('PASS concurrent Station revision, equal counts with different IDs, same ID with newer text');
+}
+
 async function main() {
   env = await initializeTestEnvironment({
     projectId, firestore: { host, port, rules: fs.readFileSync('firestore.rules', 'utf8') }
@@ -733,7 +997,8 @@ async function main() {
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium' });
   const tests = [
     rules, large, migration, deletion, backups, guards, recovery, stationAdmin,
-    stationPagehide, stationEmpty
+    stationPagehide, stationEmpty, idbRecovery, stationLegacyRecovery, stationPageRecovery,
+    localAhead, stationRace
   ];
   for (const test of tests) {
     if (process.argv.length === 2 || process.argv.includes(test.name)) await test();
