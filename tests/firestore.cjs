@@ -592,13 +592,150 @@ async function stationAdmin() {
   console.log('PASS Station overflow, admin listing, edit, new page, original stamps, shrink and delete');
 }
 
+async function stationPagehide() {
+  const uid = 'publisher';
+  const writer = await device(uid, { books: [makeBook('air', 3), makeBook('quiet', 2)] });
+  await ready(writer, 2);
+  await writer.waitForFunction(() => localStorage.getItem(getStorageKey('typewriter_last_cloud_backup_time')));
+  const stations = profile(uid).collection('station');
+  const snapshot = async id => {
+    const ref = stations.doc(id);
+    const doc = await ref.get();
+    assert(doc.exists, id + ' must stay published');
+    const pages = await ref.collection('pages').get();
+    return { header: doc.data(), pages: pages.docs.map(d => [d.id, d.data()]) };
+  };
+  const goLive = () => writer.evaluate(async () => {
+    DOM.draftInput.value = 'unfinished draft';
+    toggleStationLive();
+    return stationJobs.get('air');
+  });
+  await writer.evaluate(async () => {
+    for (const id of ['quiet', 'air']) {
+      state.activeBookId = id;
+      await publishActiveBook();
+      closeStationShareConfirmation();
+    }
+    await executeFirestoreSync();
+  });
+  assert(await goLive());
+  const quiet = await snapshot('quiet');
+  const live = await snapshot('air');
+  assert.equal(quiet.header.isLive, false);
+  assert.equal(live.header.isLive, true);
+  assert.equal(live.header.liveDraft, 'unfinished draft');
+  assert.equal(live.pages.length, 3);
+
+  const hide = () => writer.evaluate(async () => {
+    // Pending live timers must not put text back after the close update.
+    scheduleStationDraftPush();
+    window.dispatchEvent(new PageTransitionEvent('pagehide'));
+    await Promise.all([...stationJobs.values()]);
+    const key = stationDeleteKey(currentUser.uid);
+    return {
+      published: state.books.every(book => book.stationPublished && !book.stationLive),
+      deletes: [...SafeStorage.getJSON(key, []), ...await idbGet(key, [])]
+    };
+  });
+  const checkOffAir = async before => {
+    const after = await snapshot('air');
+    assert(after.header.lastWrite.toMillis() > before.header.lastWrite.toMillis());
+    assert.deepEqual(after, {
+      ...before, header: { ...before.header, isLive: false, liveDraft: '', lastWrite: after.header.lastWrite }
+    });
+    assert.deepEqual(await snapshot('quiet'), quiet);
+  };
+  writer.network.length = 0;
+  assert.deepEqual(await hide(), { published: true, deletes: [] });
+  const writes = writer.network.filter(request => request.includes('"writes"'));
+  const paths = writes.flatMap(request => [...request.matchAll(/documents\/(station\/[^"]+)/g)].map(match => match[1]));
+  assert.deepEqual(paths, ['station/air']);
+  await checkOffAir(live);
+  await writer.reload();
+  await writer.evaluate(identity => login(identity), user(uid));
+  await ready(writer, 2);
+  await writer.evaluate(() => reconcileStationPublishState());
+  await checkOffAir(live);
+
+  // A real tab can disappear before the metadata update reaches Firestore.
+  assert(await goLive());
+  const again = await snapshot('air');
+  assert(again.header.isLive);
+  await writer.context().setOffline(true);
+  await writer.waitForFunction(() => !navigator.onLine);
+  assert.deepEqual(await hide(), { published: true, deletes: [] });
+  await writer.reload();
+  await writer.evaluate(async identity => { login(identity); await storageHydration; }, user(uid));
+  await writer.context().setOffline(false);
+  await ready(writer, 2);
+  await writer.waitForFunction(() => !localStorage.getItem(stationStopKey(currentUser.uid)));
+  await writer.evaluate(() => reconcileStationPublishState());
+  assert(await writer.evaluate(() => state.books.every(book => book.stationPublished && !book.stationLive)));
+  await checkOffAir(again);
+
+  // Deleting private copies is not an explicit Station unpublish either.
+  writer.on('dialog', dialog => dialog.accept());
+  await writer.evaluate(async () => {
+    state.activeBookId = 'air';
+    deleteCurrentBook();
+    await DOM.btnClearAll.onclick();
+    await Promise.all([...stationJobs.values()]);
+  });
+  assert(await writer.evaluate(() => !state.books.some(book => ['air', 'quiet'].includes(book.id))));
+  await checkOffAir(again);
+  await writer.close();
+  console.log('PASS pagehide, reload and offline reconnect leave both publications intact and only end the live stream');
+}
+
+async function stationEmpty() {
+  const uid = 'empty-writer';
+  const writer = await device(uid);
+  await ready(writer, 0);
+  const ref = profile(uid).doc('station/empty');
+  assert(await writer.evaluate(async book => {
+    state.books = [book];
+    state.activeBookId = book.id;
+    state.currentPageId = null;
+    await publishActiveBook();
+    return Boolean(getActiveBook().stationPublished);
+  }, makeBook('empty', 0)));
+  const header = (await ref.get()).data();
+  assert.equal(header.pageCount, 0);
+  assert.equal(header.wordCount, 0);
+  assert.deepEqual(header.pageIndex, []);
+  assert((await ref.collection('pages').get()).empty);
+  const reader = await device(null, { hash: '#/station/empty' });
+  await reader.locator('.station-manuscript').waitFor({ state: 'attached' });
+  assert.equal(await reader.locator('.station-header h1').textContent(), 'Test empty');
+  assert.equal(await reader.locator('.station-page, .station-off-air').count(), 0);
+  assert(!reader.network.some(r => r.includes('"collectionId":"pages"') || r.includes('empty/pages/')));
+  await writer.evaluate(() => executeFirestoreSync());
+  await writer.reload();
+  await writer.evaluate(identity => login(identity), user(uid));
+  await ready(writer, 1);
+  await writer.evaluate(() => reconcileStationPublishState());
+  assert.equal(await writer.evaluate(() => getActiveBook().pages.length), 0);
+  writer.once('dialog', dialog => dialog.accept());
+  await writer.evaluate(() => unpublishActiveBook());
+  await reader.locator('.station-off-air').waitFor();
+  assert(!(await ref.get()).exists);
+  assert((await ref.collection('pages').get()).empty);
+  await reader.close();
+  await writer.close();
+  console.log('PASS zero-page publish, empty reader, reload and explicit unpublish');
+}
+
 async function main() {
   env = await initializeTestEnvironment({
     projectId, firestore: { host, port, rules: fs.readFileSync('firestore.rules', 'utf8') }
   });
   await env.clearFirestore();
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium' });
-  for (const test of [rules, large, migration, deletion, backups, guards, recovery, stationAdmin]) {
+  const tests = [
+    rules, large, migration, deletion, backups, guards, recovery, stationAdmin,
+    stationPagehide, stationEmpty
+  ];
+  for (const test of tests) {
     if (process.argv.length === 2 || process.argv.includes(test.name)) await test();
   }
   assert.deepEqual(errors, []);

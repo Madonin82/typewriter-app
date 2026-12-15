@@ -31,5 +31,7 @@ Pass one or more test names to run a subset, for example `node tests/firestore.c
 | guards | 1, 7, 10 | Future client version, guest Station and sync status through a failed commit and retry |
 | recovery | 7, 19 | Interrupted multi-batch edit, blank local copy reusing an existing ID |
 | stationAdmin | 4, 12, 15, 16 | Overflow, admin edits, owner stamps, admin listing, cleanup |
+| stationPagehide | Review fix 1 | Captured metadata-only write, offline reload and reconnect, intact live and non-live publications after private deletion and reset |
+| stationEmpty | Review fix 2 | Zero counts, empty index, public reader without page requests, reload and manual unpublish |
 
 The suite leaves production rules, Firebase Auth and GitHub Pages untouched. Production deployment is a separate reviewer step.
