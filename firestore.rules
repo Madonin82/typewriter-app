@@ -20,61 +20,102 @@ service cloud.firestore {
     function stationKeysAreValid() {
       return request.resource.data.keys().hasOnly([
         'ownerUid', 'isGuest', 'title', 'stationName', 'isLive', 'liveDraft',
-        'pages', 'display', 'updatedAt', 'lastWrite', 'lastUpdateAddedPages'
+        'pageCount', 'wordCount', 'pageIndex', 'display', 'updatedAt',
+        'lastWrite', 'lastUpdateAddedPages'
       ]);
     }
 
     function stationContentIsValid() {
-      return request.resource.data.title is string
-        && request.resource.data.title.size() <= 500
-        && request.resource.data.stationName is string
-        && request.resource.data.stationName.size() <= 40
-        && request.resource.data.liveDraft is string
-        && request.resource.data.liveDraft.size() <= 50000
-        && request.resource.data.pages is list
-        && request.resource.data.pages.size() <= 50000
-        && request.resource.data.lastUpdateAddedPages is number;
+      let data = request.resource.data;
+      return data.title is string && data.title.size() <= 500
+        && data.stationName is string && data.stationName.size() <= 40
+        && data.isLive is bool
+        && data.liveDraft is string && data.liveDraft.size() <= 50000
+        && data.pageCount is int && data.pageCount >= 0
+        && data.wordCount is int && data.wordCount >= 0
+        && data.pageIndex is list && data.pageIndex.size() == data.pageCount
+        && data.lastUpdateAddedPages is number;
     }
 
-    function existingStationIsGuest() {
-      return resource.data.keys().hasAll(['isGuest']) && resource.data.isGuest == true;
+    // Validate the stamps on the document itself. No per-write parent lookup.
+    function canCreateStationItem() {
+      let data = request.resource.data;
+      return request.auth != null && data.ownerUid is string && data.isGuest is bool
+        && (isStationAdmin() ||
+            (data.ownerUid == request.auth.uid && data.isGuest == isAnonymous()));
     }
 
-    // Private writer data is available only to its owner with a verified email.
-    // Anonymous users are intentionally excluded from both this match and its recursive children.
+    function canManageStationItem() {
+      return request.auth != null &&
+        (isStationAdmin() || (resource.data.ownerUid == request.auth.uid &&
+          (!isAnonymous() || resource.data.get('isGuest', false))));
+    }
+
+    function keepsStationOwner() {
+      return request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.isGuest == resource.data.get('isGuest', false);
+    }
+
+    function validStationPage() {
+      let data = request.resource.data;
+      return data.keys().hasOnly(['ownerUid', 'isGuest', 'number', 'wordCount',
+                                  'firstChunkAt', 'chunks', 'partCount', 'partsHash'])
+        && data.number is int && data.wordCount is int && data.wordCount >= 0
+        && data.chunks is list && data.get('partCount', 0) is int
+        && data.get('partCount', 0) >= 0;
+    }
+
+    function validStationPart() {
+      return request.resource.data.keys().hasOnly(['ownerUid', 'isGuest', 'data'])
+        && request.resource.data.data is string;
+    }
+
     match /users/{userId} {
-      allow read, write: if isVerifiedUser() && request.auth.uid == userId;
+      function privateWriter() {
+        return isVerifiedUser() && request.auth.uid == userId;
+      }
 
-      match /{document=**} {
-        allow read, write: if isVerifiedUser() && request.auth.uid == userId;
+      allow read, delete: if privateWriter();
+      allow create: if privateWriter()
+        && !request.resource.data.keys().hasAny(['books', 'previousCloudBooksBackup']);
+      allow update: if privateWriter()
+        && !request.resource.data.diff(resource.data).addedKeys().hasAny(['books', 'previousCloudBooksBackup'])
+        && !request.resource.data.diff(resource.data).changedKeys().hasAny(['books', 'previousCloudBooksBackup']);
+
+      // Rules v2 recursive wildcards match zero segments too. Require a child
+      // collection so this grant can't bypass the root's legacy field guard.
+      match /{collection}/{document=**} {
+        allow read, write: if privateWriter();
       }
     }
 
-    // Station is public to read. Writers must use the fixed schema and stamp lastWrite.
     match /station/{bookId} {
       allow read: if true;
-
-      allow create: if request.auth != null
-                    && request.resource.data.ownerUid == request.auth.uid
+      allow create: if request.auth != null && request.resource.data.ownerUid == request.auth.uid
                     && request.resource.data.isGuest == isAnonymous()
-                    && stationKeysAreValid()
-                    && stationContentIsValid();
+                    && stationKeysAreValid() && stationContentIsValid();
+      allow update: if canManageStationItem() && keepsStationOwner()
+                    && ((stationKeysAreValid() && stationContentIsValid())
+                        || ('pages' in resource.data &&
+                            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isLive', 'liveDraft', 'lastWrite'])
+                            && request.resource.data.isLive is bool
+                            && request.resource.data.liveDraft is string
+                            && request.resource.data.liveDraft.size() <= 50000));
+      allow delete: if canManageStationItem();
 
-      allow update: if request.auth != null
-                    && stationKeysAreValid()
-                    && stationContentIsValid()
-                    && request.resource.data.ownerUid == resource.data.ownerUid
-                    && request.resource.data.isGuest == existingStationIsGuest()
-                    && (
-                      isStationAdmin()
-                      || (resource.data.ownerUid == request.auth.uid
-                          && ((!isAnonymous()) || existingStationIsGuest()))
-                    );
+      match /pages/{pageId} {
+        allow read: if true;
+        allow create: if canCreateStationItem() && validStationPage();
+        allow update: if canManageStationItem() && keepsStationOwner() && validStationPage();
+        allow delete: if canManageStationItem();
 
-      allow delete: if request.auth != null
-                    && (isStationAdmin()
-                        || (resource.data.ownerUid == request.auth.uid
-                            && ((!isAnonymous()) || existingStationIsGuest())));
+        match /parts/{partId} {
+          allow read: if true;
+          allow create: if canCreateStationItem() && validStationPart();
+          allow update: if canManageStationItem() && keepsStationOwner() && validStationPart();
+          allow delete: if canManageStationItem();
+        }
+      }
     }
 
     // Chatroom rules: authenticated users can read and write in the shared room

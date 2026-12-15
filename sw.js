@@ -1,8 +1,9 @@
-const CACHE_NAME = 'typewriter-studio-v5';
+const CACHE_NAME = 'typewriter-studio-v6';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
   './style.css',
+  './firestore-storage.js',
   './app.js',
   './text-worker.js',
   './jszip.min.js',
