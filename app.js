@@ -1704,8 +1704,8 @@ function getChatRoute() {
   return window.location.hash === '#/chat' || window.location.hash === '#/chat/';
 }
 
-function stationPagesForBook(book) {
-  return sanitizeBooksForCloudSync([book])[0].pages.map(page => ({
+function stationPagesForBook(sanitizedBook) {
+  return sanitizedBook.pages.map(page => ({
     pageId: page.id, number: page.number, wordCount: CloudStore.words(page),
     firstChunkAt: page.chunks.find(c => c.timestamp)?.timestamp || null,
     chunks: page.chunks.map(({ text, timestamp }) => ({ text, timestamp }))
@@ -1880,7 +1880,9 @@ function recordStationPageSeen(bookId, pageIndex, totalPages = null) {
 }
 
 const stationJobs = new Map();
-const stationBaselines = new Map();
+// Only the actual pages array that published a revision can prove a later
+// local removal. Reloads, restores and private pulls replace that array.
+const stationBaselines = new WeakMap();
 const pendingStationDeletes = new Set();
 
 function stationJob(id, work) {
@@ -1898,6 +1900,49 @@ function stationJob(id, work) {
 
 function stationIndex(data) {
   return data?.pageIndex || data?.pages || [];
+}
+
+// Station omits private chunk IDs. Match committed text in order on this page
+// so repeated passages, even on the same page, survive recovery.
+function missingStationChunks(local, published) {
+  let matched = 0;
+  for (const chunk of local.chunks) {
+    if (matched === published.chunks.length) break;
+    if (getChunkText(chunk) === getChunkText(published.chunks[matched])) matched++;
+  }
+  return published.chunks.slice(matched);
+}
+
+function stationBehindError() {
+  return new Error('Station has pages or text missing here. Use Safety Archive → Restore from Station → Restore → merge.');
+}
+
+// A private sync can be complete and still predate the publication. Account
+// for both the public index and any bodies left by an interrupted push.
+async function readStationBaseline(publication, pages, uid) {
+  const previous = publication.data();
+  const byId = new Map(pages.map(page => [page.pageId, page]));
+  const byNumber = new Map(pages.map(page => [page.number, page]));
+  // Admin curation permits editing another author's text on existing IDs.
+  const protectText = !previous || previous.ownerUid === uid;
+  for (const entry of stationIndex(previous)) {
+    // Pre-migration inline pages have numbers and chunks but no IDs.
+    const local = previous.pageIndex ? byId.get(entry.pageId) : byNumber.get(entry.number);
+    if (!local || (protectText && !previous.pageIndex && missingStationChunks(local, entry).length)) {
+      throw stationBehindError();
+    }
+  }
+  const known = new Map();
+  const snapshot = await publication.ref.collection('pages').get(CloudStore.server);
+  for (const doc of snapshot.docs) {
+    const data = doc.data();
+    const local = byId.get(doc.id);
+    if (!local || (protectText && missingStationChunks(local, await CloudStore.readPage(doc)).length)) {
+      throw stationBehindError();
+    }
+    known.set(doc.id, { hash: CloudStore.hash(data), partCount: data.partCount || 0 });
+  }
+  return known;
 }
 
 function stationPayloadForBook(book, pages, owner, previous, overrides) {
@@ -1925,8 +1970,10 @@ function pushStationSnapshot(book, overrides = {}) {
   const uid = currentUser.uid;
   const id = book.id;
   return stationJob(id, async () => {
+    const source = state.books.find(b => b.id === id)?.pages;
     const check = () => {
       if (uid !== currentUser?.uid || stationDeletionPending(id) || !navigator.onLine ||
+          state.books.find(b => b.id === id)?.pages !== source ||
           (!isAnonymousUser() && (!firestoreSession?.ready || firestoreSession.future || state.settings.offlineMode))) {
         throw new Error('waiting for the complete library to sync');
       }
@@ -1936,10 +1983,13 @@ function pushStationSnapshot(book, overrides = {}) {
     if (overrides.updatedAt === null) {
       // Streaming draft changes must never republish the editor or resurrect
       // a book unpublished on another device.
+      if (!book.stationLive) return false;
       await ref.update({ liveDraft: overrides.liveDraft, lastWrite: CloudStore.timestamp() });
       return true;
     }
-    const previous = (await ref.get(CloudStore.server)).data();
+    const publication = await ref.get(CloudStore.server);
+    const previous = publication.data();
+    check();
     if (!previous && !overrides.publish) throw new Error('this book is no longer published');
     if (previous && previous.ownerUid !== uid && !STATION_ADMIN_UIDS.includes(uid)) {
       throw new Error('this Station belongs to another writer');
@@ -1947,46 +1997,48 @@ function pushStationSnapshot(book, overrides = {}) {
     const owner = previous ? { ownerUid: previous.ownerUid, isGuest: !!previous.isGuest }
       : { ownerUid: uid, isGuest: isAnonymousUser() };
     const collection = ref.collection('pages');
-    const cache = stationBaselines.get(id);
-    // A first push on this device (or a different publisher revision) must
-    // account for all existing pages, including an interrupted earlier push.
-    const known = new Map();
-    if (cache && previous?.updatedAt?.isEqual(cache.updatedAt)) {
-      for (const [key, value] of cache.pages) known.set(key, value);
-    } else {
-      const snapshot = await collection.get(CloudStore.server);
-      for (const doc of snapshot.docs) {
-        const data = doc.data();
-        known.set(doc.id, { hash: CloudStore.hash(data), partCount: data.partCount || 0 });
-      }
-    }
-    check();
     const current = state.books.find(b => b.id === id);
-    if (!Array.isArray(current?.pages)) throw new Error('the editor copy is unavailable');
-    const pages = stationPagesForBook(current);
+    if (!Array.isArray(source)) throw new Error('the editor copy is unavailable');
+    const [privateBook] = sanitizeBooksForCloudSync([current]);
+    const pages = stationPagesForBook(privateBook);
+    const cache = stationBaselines.get(source);
+    const samePublication = cache && previous?.pageIndex && previous.updatedAt?.isEqual?.(cache.updatedAt) &&
+      cache.indexHash === CloudStore.hash(previous.pageIndex);
+    const known = samePublication ? new Map(cache.pages) : await readStationBaseline(publication, pages, uid);
+    check();
     const header = stationPayloadForBook(current, pages, owner, previous, overrides);
     if (CloudStore.estimatePayloadByteSize(header) > 1000 * 1024) throw new Error('Station contents index too large');
     const next = new Map();
     const groups = [];
-    for (const { pageId, ...fields } of pages) {
+    for (const [index, { pageId, ...fields }] of pages.entries()) {
       if (next.has(pageId)) throw new Error('Duplicate Station page ID');
       const old = known.get(pageId);
       const ops = CloudStore.pageOps(collection.doc(pageId), { ...owner, ...fields }, old?.partCount);
       const body = ops.at(-1).data;
       const hash = CloudStore.hash(body);
       if (old?.hash !== hash) groups.push(ops);
-      next.set(pageId, { hash, partCount: body.partCount || 0 });
+      // Station can acknowledge a live edit before private sync. An older
+      // private checkpoint for the same ID cannot authorize deleting it.
+      const privateHash = CloudStore.hash(privateBook.pages[index]);
+      next.set(pageId, { hash, privateHash, partCount: body.partCount || 0 });
       known.delete(pageId);
     }
-    for (const [pageId, old] of known) groups.push(CloudStore.pageOps(collection.doc(pageId), null, old.partCount));
+    // Only a replacement of our own unchanged revision can remove pages.
+    // Publishing again or starting/streaming live cannot authorize a deletion.
+    for (const [pageId, old] of known) {
+      const privatePage = firestoreSession?.base.get(id)?.pages.get(pageId);
+      if (!samePublication || overrides.publish || overrides.isLive !== false ||
+          (!isAnonymousUser() && privatePage?.hash !== old.privateHash)) throw stationBehindError();
+      groups.push(CloudStore.pageOps(collection.doc(pageId), null, old.partCount));
+    }
     groups.push([{ ref, data: header }]);
-    stationBaselines.delete(id);
-    await CloudStore.commit(db, groups, check);
+    stationBaselines.delete(source);
+    await CloudStore.publish(db, publication, groups, known, check);
     const saved = (await ref.get(CloudStore.server)).data();
     if (!saved || CloudStore.hash(saved.pageIndex) !== CloudStore.hash(header.pageIndex)) {
       throw new Error('the Station changed during publication');
     }
-    stationBaselines.set(id, { updatedAt: saved.updatedAt, pages: next });
+    stationBaselines.set(source, { updatedAt: saved.updatedAt, indexHash: CloudStore.hash(saved.pageIndex), pages: next });
     lastStationError = null;
     return true;
   });
@@ -2034,7 +2086,7 @@ function deleteStationSnapshot(book) {
   const key = stationDeleteKey(uid) + '/' + id;
   pendingStationDeletes.add(key);
   const saved = saveStationDeletes(uid);
-  stationBaselines.delete(id);
+  stationBaselines.delete(book.pages);
   return stationJob(id, async () => {
     await saved;
     const check = () => {
@@ -2555,6 +2607,8 @@ function toggleStationLive() {
   }
   pushStationSnapshot(book, { isLive: book.stationLive, liveDraft: book.stationLive && DOM.draftInput ? DOM.draftInput.value : '' }).then(success => {
     if (!success) {
+      if (targetLive) book.stationLive = false;
+      updateStationControls();
       showToast(`Couldn't update live status — ${stationWriteErrorMessage()}`);
       return;
     }
@@ -2605,7 +2659,7 @@ function endStationStreams(books) {
   const stops = SafeStorage.getJSON(key, {});
   for (const book of live) {
     book.stationLive = false;
-    stops[book.id] = stationBaselines.get(book.id)?.updatedAt?.toMillis?.() ?? Date.now();
+    stops[book.id] = stationBaselines.get(book.pages)?.updatedAt?.toMillis?.() ?? Date.now();
   }
   SafeStorage.setItem(key, stops);
   if (navigator.onLine) {
@@ -5165,11 +5219,27 @@ async function fetchAndRenderStationBackups() {
 
       li.querySelector('.btn-restore-station').onclick = async () => {
         try {
+          const session = firestoreSession;
+          if (!session?.ready) throw new Error('Wait for the private library to finish loading.');
+          checkCloud(session);
+          // The archive list may have been open while another writer updated
+          // Station. Only merge a complete, stable snapshot of our publication.
+          const snapshot = await docSnap.ref.get(CloudStore.server);
+          const publication = snapshot.data();
+          if (publication?.ownerUid !== session.uid) throw new Error('Publication unavailable.');
           const pages = [];
-          for (let i = 0; i < stationIndex(data).length; i += STATION_RANGE) {
-            pages.push(...await readStationRange(bookId, data, i));
+          for (let i = 0; i < stationIndex(publication).length; i += STATION_RANGE) {
+            pages.push(...await readStationRange(bookId, publication, i));
           }
-          restoreBookFromStation(bookId, { ...data, pages });
+          const keys = pages.map(p => publication.pageIndex ? p.pageId : p.number);
+          if (new Set(keys).size !== pages.length || pages.some(p => !Array.isArray(p.chunks)) ||
+              (publication.pageIndex && (publication.pageCount !== pages.length ||
+                !snapshot.isEqual(await docSnap.ref.get(CloudStore.server))))) {
+            throw new Error('Station changed or is incomplete. Please retry.');
+          }
+          checkCloud(session);
+          if (!session.ready) throw new Error('Private library changed. Please retry.');
+          restoreBookFromStation(bookId, { ...publication, pages });
         } catch (error) {
           showToast('Could not restore Station. ' + error.message);
         }
@@ -5196,8 +5266,8 @@ function restoreBookFromStation(bookId, stationData) {
     tags: [],
     chunks: Array.isArray(sp.chunks) ? sp.chunks.map(c => ({
       id: 'chunk_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
-      text: c.text || '',
-      timestamp: c.timestamp || new Date().toISOString()
+      text: getChunkText(c),
+      timestamp: c.timestamp ?? null
     })) : [],
     locked: true,
     targetWordCount: 300,
@@ -5205,7 +5275,7 @@ function restoreBookFromStation(bookId, stationData) {
     schemaVersion: CURRENT_SCHEMA_VERSION
   }));
 
-  const rebuiltBook = migrateSingleBook({
+  const rebuiltBook = libraryBook({
     id: bookId,
     title: title,
     stationName: stationName,
@@ -5236,18 +5306,22 @@ function restoreBookFromStation(bookId, stationData) {
       state.books[existingIndex] = rebuiltBook;
     } else if (lower === 'merge') {
       const existingBook = state.books[existingIndex];
-      rebuiltBook.pages.forEach(newP => {
-        const found = existingBook.pages.find(p => p.number === newP.number);
+      const byId = CloudStore.byId(existingBook.pages);
+      const byNumber = new Map(existingBook.pages.map(p => [p.number, p]));
+      rebuiltBook.pages.forEach((newP, index) => {
+        const found = rawPages[index].pageId ? byId.get(newP.id) : byNumber.get(newP.number);
         if (!found) {
           existingBook.pages.push(newP);
         } else {
-          newP.chunks.forEach(nc => {
-            if (!existingBook.pages.some(p => p.chunks.some(c => c.text === nc.text))) {
-              found.chunks.push(nc);
-            }
-          });
+          const missing = missingStationChunks(found, newP);
+          if (missing.length) {
+            found.chunks.push(...missing);
+            found.updatedAt = Date.now();
+          }
         }
       });
+      existingBook.pages.sort((a, b) => a.number - b.number);
+      existingBook.pages.forEach((page, i) => { page.number = i + 1; });
       existingBook.updatedAt = Date.now();
     } else {
       return;
@@ -5257,11 +5331,12 @@ function restoreBookFromStation(bookId, stationData) {
   }
 
   state.activeBookId = rebuiltBook.id;
-  if (rebuiltBook.pages && rebuiltBook.pages.length > 0) {
-    state.currentPageId = rebuiltBook.pages[rebuiltBook.pages.length - 1].id;
-  }
+  state.currentPageId = getActiveBook().pages.at(-1)?.id || null;
+  PageWordCountCache.invalidate();
 
-  saveStorage(true, false, true /* userIntentReset */);
+  // Save and sync privately without initiating a studio reset or a live push.
+  saveStorage(false, true);
+  syncToFirestore();
   closeSafetyArchiveModal();
   renderAll();
   showToast(`Successfully restored "${rebuiltBook.title}" from Station stream!`);
