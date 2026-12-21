@@ -38,5 +38,6 @@ Pass one or more test names to run a subset, for example `node tests/firestore.c
 | stationPageRecovery | Indexed Station | Repeat with page documents. Verify the index, every body, saved IDs, word counts and a safe update after reload |
 | localAhead | Private migration | Preserve 463 local pages over 461 legacy pages and protect a subsequent Station-only page in the same session |
 | stationRace | Concurrent publication | Advance the public revision between preflight and commit. Try equal counts with different IDs and matching IDs with newer text |
+| dialogs | In-app dialogs | Drive the shared in-app dialog through its `data-testid` selectors: create-book confirm / cancel / Escape / empty name / Enter, titled `createNewBook` path with no dialog, single-instance rejection, update-Station confirm and cancel-pushes-nothing, restore merge / replace / cancel-changes-nothing, and Enter in Restore merging (never replacing) |
 
 The suite leaves production rules, Firebase Auth and GitHub Pages untouched. Production deployment is a separate reviewer step.

@@ -338,6 +338,14 @@ function initDOM() {
     btnCopyStationLink: document.getElementById('btn-copy-station-link'),
     btnCloseStationShare: document.getElementById('btn-close-station-share'),
     btnCloseStationShareSecondary: document.getElementById('btn-close-station-share-secondary'),
+    inAppDialog: document.getElementById('inapp-dialog'),
+    inAppDialogMessage: document.getElementById('inapp-dialog-message'),
+    inAppDialogDetail: document.getElementById('inapp-dialog-detail'),
+    inAppDialogInput: document.getElementById('inapp-dialog-input'),
+    inAppDialogConfirm: document.getElementById('inapp-dialog-confirm'),
+    inAppDialogCancel: document.getElementById('inapp-dialog-cancel'),
+    inAppDialogMerge: document.getElementById('inapp-dialog-merge'),
+    inAppDialogReplace: document.getElementById('inapp-dialog-replace'),
     btnDeleteBook: document.getElementById('btn-delete-book'),
 
     pagesList: document.getElementById('pages-list'),
@@ -2528,12 +2536,12 @@ function getStationPagesAddedSince(book, sinceTimestamp) {
   })).length;
 }
 
-function updateStationSnapshot() {
+async function updateStationSnapshot() {
   const book = getActiveBook();
   if (!book || !book.stationPublished || book.stationLive) return;
   const commitCount = getUnpushedCommitCount(book);
   const addedPages = getStationPagesAddedSince(book, book.lastStationUpdate);
-  if (!confirm(`Push ${commitCount} new commit${commitCount === 1 ? '' : 's'} to the public Station?`)) return;
+  if (!await showInAppConfirm(`Push ${commitCount} new commit${commitCount === 1 ? '' : 's'} to the public Station?`)) return;
   pushStationSnapshot(book, { isLive: false, liveDraft: '', lastUpdateAddedPages: addedPages }).then(success => {
     if (!success) {
       showToast(`Couldn't update Station — ${stationWriteErrorMessage()}`);
@@ -2563,6 +2571,146 @@ function showStationShareConfirmation(book) {
 
 function closeStationShareConfirmation() {
   if (DOM.stationShareModal) DOM.stationShareModal.classList.add('hidden');
+}
+
+// ─── IN-APP DIALOG ──────────────────────────────────────────────
+// Promise-based replacement for the native prompt()/confirm() calls that
+// browser automation cannot see (a native dialog is invisible to it and
+// auto-dismisses as Cancel). One shared dialog instance serves every
+// caller: a request made while a dialog is already open resolves
+// immediately as Cancel (null for prompt/restore, false for confirm)
+// instead of stacking a second dialog. Cancel, Escape and clicking the
+// backdrop all resolve as Cancel and change no state, exactly like
+// dismissing the native dialog.
+let inAppDialogSession = null;
+
+function inAppDialogCancelValue(mode) {
+  return mode === 'confirm' ? false : null;
+}
+
+function inAppDialogFocusable() {
+  return [DOM.inAppDialogInput, DOM.inAppDialogMerge, DOM.inAppDialogReplace,
+    DOM.inAppDialogConfirm, DOM.inAppDialogCancel]
+    .filter(el => el && !el.classList.contains('hidden'));
+}
+
+function closeInAppDialog(result) {
+  const session = inAppDialogSession;
+  if (!session) return;
+  inAppDialogSession = null;
+  if (DOM.inAppDialog) DOM.inAppDialog.classList.add('hidden');
+  document.removeEventListener('keydown', session.onCaptureKeydown, true);
+  const opener = session.opener;
+  if (opener && opener !== document.body && document.contains(opener) && typeof opener.focus === 'function') {
+    opener.focus();
+  }
+  session.resolve(result);
+}
+
+function onInAppDialogKeydown(event) {
+  const session = inAppDialogSession;
+  if (!session) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    closeInAppDialog(inAppDialogCancelValue(session.mode));
+    return;
+  }
+  if (event.key === 'Tab') {
+    // Keep Tab cycling inside the dialog while it is open.
+    event.stopPropagation();
+    const focusable = inAppDialogFocusable();
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+    return;
+  }
+  if (event.key === 'Enter') {
+    // Enter on a focused button activates that button natively — that is
+    // what makes a deliberate Tab-to-Replace + Enter work, and it can never
+    // be a reflexive Enter. Only intercept Enter from the input / card,
+    // where it means the dialog's default action.
+    if (event.target.closest('button')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (session.mode === 'restore') closeInAppDialog('merge');
+    else if (session.mode === 'prompt') closeInAppDialog(DOM.inAppDialogInput.value);
+    else closeInAppDialog(true);
+  }
+}
+
+function openInAppDialog({ message, detail = '', inputValue = null, mode = 'confirm' }) {
+  return new Promise(resolve => {
+    if (!DOM.inAppDialog || inAppDialogSession) {
+      resolve(inAppDialogCancelValue(mode));
+      return;
+    }
+    const session = { resolve, mode, opener: document.activeElement, onCaptureKeydown: null };
+    inAppDialogSession = session;
+
+    DOM.inAppDialogMessage.textContent = message;
+    DOM.inAppDialogDetail.textContent = detail;
+    DOM.inAppDialogDetail.classList.toggle('hidden', !detail);
+
+    const hasInput = inputValue !== null;
+    DOM.inAppDialogInput.classList.toggle('hidden', !hasInput);
+    if (hasInput) DOM.inAppDialogInput.value = inputValue;
+
+    const isRestore = mode === 'restore';
+    DOM.inAppDialogMerge.classList.toggle('hidden', !isRestore);
+    DOM.inAppDialogReplace.classList.toggle('hidden', !isRestore);
+    DOM.inAppDialogConfirm.classList.toggle('hidden', isRestore);
+
+    // Escape must cancel the dialog even if focus somehow sits outside it,
+    // and must never reach the app's global Escape handlers (the ESC menu
+    // toggle and friends). Capture phase runs before any of them.
+    session.onCaptureKeydown = (event) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeInAppDialog(inAppDialogCancelValue(mode));
+    };
+    document.addEventListener('keydown', session.onCaptureKeydown, true);
+
+    DOM.inAppDialog.classList.remove('hidden');
+
+    // Focus the input when there is one (native prompt behaviour), Merge
+    // for Restore (the safe default), otherwise Confirm.
+    const initialFocus = hasInput ? DOM.inAppDialogInput
+      : (isRestore ? DOM.inAppDialogMerge : DOM.inAppDialogConfirm);
+    initialFocus.focus();
+    if (hasInput) DOM.inAppDialogInput.select();
+  });
+}
+
+// Resolves true on Confirm, false on Cancel / Escape / backdrop click.
+function showInAppConfirm(message) {
+  return openInAppDialog({ message, mode: 'confirm' });
+}
+
+// Resolves the entered text on Confirm, null on Cancel / Escape / backdrop.
+function showInAppPrompt(message, defaultValue) {
+  return openInAppDialog({ message, inputValue: defaultValue ?? '', mode: 'prompt' });
+}
+
+// Resolves 'merge', 'replace', or null on Cancel / Escape / backdrop.
+// Merge is focused on open and is the Enter default; Replace only ever
+// resolves from an explicit click on its own button.
+function showInAppRestoreChoice(title) {
+  return openInAppDialog({
+    message: `A book with title "${title}" already exists locally.`,
+    detail: 'Merge appends the pages and commits that are missing from the local book. ' +
+      'Replace overwrites the local book with the Station copy. ' +
+      'Cancel leaves the local book unchanged.',
+    mode: 'restore'
+  });
 }
 
 async function copyStationLink() {
@@ -5239,7 +5387,7 @@ async function fetchAndRenderStationBackups() {
           }
           checkCloud(session);
           if (!session.ready) throw new Error('Private library changed. Please retry.');
-          restoreBookFromStation(bookId, { ...publication, pages });
+          await restoreBookFromStation(bookId, { ...publication, pages });
         } catch (error) {
           showToast('Could not restore Station. ' + error.message);
         }
@@ -5254,7 +5402,7 @@ async function fetchAndRenderStationBackups() {
   }
 }
 
-function restoreBookFromStation(bookId, stationData) {
+async function restoreBookFromStation(bookId, stationData) {
   const title = stationData.title || 'Restored Station Book';
   const stationName = stationData.stationName || '';
   const rawPages = stationData.pages || [];
@@ -5299,12 +5447,11 @@ function restoreBookFromStation(bookId, stationData) {
 
   const existingIndex = state.books.findIndex(b => b.id === bookId);
   if (existingIndex !== -1) {
-    const action = prompt(`A book with title "${rebuiltBook.title}" already exists locally.\n\nType 'replace' to overwrite, 'merge' to append missing pages, or cancel.`, "merge");
+    const action = await showInAppRestoreChoice(rebuiltBook.title);
     if (!action) return;
-    const lower = action.trim().toLowerCase();
-    if (lower === 'replace') {
+    if (action === 'replace') {
       state.books[existingIndex] = rebuiltBook;
-    } else if (lower === 'merge') {
+    } else if (action === 'merge') {
       const existingBook = state.books[existingIndex];
       const byId = CloudStore.byId(existingBook.pages);
       const byNumber = new Map(existingBook.pages.map(p => [p.number, p]));
@@ -7070,8 +7217,14 @@ function handleFileLoadedFromDevice(file) {
 
 // ─── BOOK & PAGE MANAGEMENT ─────────────────────────────────
 
-function createNewBook(titlePrompt = null, showNotification = true, syncCloud = true) {
-  const title = titlePrompt || prompt("Enter a name for your new book slot:", `Book ${state.books.length + 1}`);
+async function createNewBook(titlePrompt = null, showNotification = true, syncCloud = true) {
+  // Callers that pass a title never prompt, and this path contains no await,
+  // so it still runs to completion synchronously exactly as before. Only the
+  // no-title call (the New Book button) shows the in-app prompt dialog.
+  let title = titlePrompt;
+  if (!title) {
+    title = await showInAppPrompt("Enter a name for your new book slot:", `Book ${state.books.length + 1}`);
+  }
   if (!title || !title.trim()) return;
 
   const newBook = {
@@ -10130,6 +10283,28 @@ function setupEventListeners() {
       if (event.target === DOM.stationShareModal) closeStationShareConfirmation();
     };
   }
+  if (DOM.inAppDialog) {
+    DOM.inAppDialog.onclick = (event) => {
+      if (event.target === DOM.inAppDialog && inAppDialogSession) {
+        closeInAppDialog(inAppDialogCancelValue(inAppDialogSession.mode));
+      }
+    };
+    DOM.inAppDialog.addEventListener('keydown', onInAppDialogKeydown);
+  }
+  if (DOM.inAppDialogConfirm) {
+    DOM.inAppDialogConfirm.onclick = () => {
+      if (!inAppDialogSession) return;
+      if (inAppDialogSession.mode === 'prompt') closeInAppDialog(DOM.inAppDialogInput.value);
+      else closeInAppDialog(true);
+    };
+  }
+  if (DOM.inAppDialogCancel) {
+    DOM.inAppDialogCancel.onclick = () => {
+      if (inAppDialogSession) closeInAppDialog(inAppDialogCancelValue(inAppDialogSession.mode));
+    };
+  }
+  if (DOM.inAppDialogMerge) DOM.inAppDialogMerge.onclick = () => closeInAppDialog('merge');
+  if (DOM.inAppDialogReplace) DOM.inAppDialogReplace.onclick = () => closeInAppDialog('replace');
   if (DOM.bookWordTarget) {
     DOM.bookWordTarget.onchange = (e) => {
       const book = getActiveBook();
