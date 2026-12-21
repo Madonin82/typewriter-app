@@ -867,10 +867,11 @@ async function behindEditor(inline) {
   assert.deepEqual((await publication.get()).data(), before);
   assert.deepEqual(await bodies(), original);
 
-  // Use the actual archive button and merge prompt, then download the export.
+  // Use the actual archive button and in-app merge dialog, then download
+  // the export.
   await writer.evaluate(() => openSafetyArchiveModal());
-  writer.once('dialog', dialog => dialog.accept('merge'));
   await writer.locator('.btn-restore-station').click();
+  await writer.locator('[data-testid="dialog-merge"]').click();
   await writer.waitForFunction(() => getActiveBook().pages.length === 463 && syncStatusText.includes('Firestore Synced'));
   const restored = await exportBook();
   assert.equal(restored.pages.length, 463);
@@ -989,6 +990,175 @@ async function stationRace() {
   console.log('PASS concurrent Station revision, equal counts with different IDs, same ID with newer text');
 }
 
+async function dialogs() {
+  const uid = 'dialogs-writer';
+  const writer = await device(uid, { books: [makeBook('main', 1)] });
+  await ready(writer, 1);
+  const dlg = writer.locator('[data-testid="inapp-dialog"]');
+  const input = writer.locator('[data-testid="dialog-input"]');
+  const message = writer.locator('[data-testid="dialog-message"]');
+  const titles = () => writer.evaluate(() => state.books.map(b => b.title));
+  const openNewBook = () => writer.evaluate(() => document.getElementById('btn-new-book').click());
+
+  // The titled createNewBook path creates its book with no dialog at all.
+  await writer.evaluate(() => createNewBook('first note', false, false));
+  assert.equal(await writer.evaluate(() => state.books.length), 2);
+  assert.equal(await dlg.isVisible(), false);
+  assert((await titles()).includes('first note'));
+
+  // Cancel creates nothing, and the input carries the Book N default.
+  await openNewBook();
+  await dlg.waitFor({ state: 'visible' });
+  assert.equal(await message.textContent(), 'Enter a name for your new book slot:');
+  assert.equal(await input.inputValue(), 'Book 3');
+  await writer.locator('[data-testid="dialog-cancel"]').click();
+  await dlg.waitFor({ state: 'hidden' });
+  assert.equal(await writer.evaluate(() => state.books.length), 2);
+
+  // Escape also cancels, and does not leak to the app's ESC menu toggle.
+  await openNewBook();
+  await dlg.waitFor({ state: 'visible' });
+  await writer.keyboard.press('Escape');
+  await dlg.waitFor({ state: 'hidden' });
+  assert.equal(await writer.evaluate(() => state.books.length), 2);
+  assert.equal(await writer.evaluate(() => overlayOpen), false);
+
+  // A second dialog request while one is open resolves as Cancel and does
+  // not replace or stack over the open dialog.
+  await openNewBook();
+  await dlg.waitFor({ state: 'visible' });
+  assert.equal(await writer.evaluate(() => showInAppConfirm('Second dialog')), false);
+  assert.equal(await message.textContent(), 'Enter a name for your new book slot:');
+  await writer.locator('[data-testid="dialog-cancel"]').click();
+  await dlg.waitFor({ state: 'hidden' });
+  assert.equal(await writer.evaluate(() => state.books.length), 2);
+
+  // Confirming a whitespace-only name creates nothing.
+  await openNewBook();
+  await dlg.waitFor({ state: 'visible' });
+  await input.fill('   ');
+  await writer.locator('[data-testid="dialog-confirm"]').click();
+  await dlg.waitFor({ state: 'hidden' });
+  assert.equal(await writer.evaluate(() => state.books.length), 2);
+
+  // Confirm creates the book under the trimmed name.
+  await openNewBook();
+  await dlg.waitFor({ state: 'visible' });
+  await input.fill('  Dialog Book  ');
+  await writer.locator('[data-testid="dialog-confirm"]').click();
+  await dlg.waitFor({ state: 'hidden' });
+  assert((await titles()).includes('Dialog Book'));
+
+  // Enter in the input confirms too.
+  await openNewBook();
+  await dlg.waitFor({ state: 'visible' });
+  await input.fill('Enter Book');
+  await input.press('Enter');
+  await dlg.waitFor({ state: 'hidden' });
+  assert((await titles()).includes('Enter Book'));
+  console.log('PASS dialogs create-book: titled path without dialog, cancel, escape, single instance, empty name, confirm and Enter');
+
+  // Publish the seeded book, then give it one unpushed commit.
+  await writer.evaluate(async () => {
+    state.activeBookId = 'main';
+    state.currentPageId = getActiveBook().pages[0].id;
+    await publishActiveBook();
+    closeStationShareConfirmation();
+  });
+  assert(await writer.evaluate(() => getActiveBook().stationPublished));
+  const stationRef = profile(uid).doc('station/main');
+  const lastUpdate = await writer.evaluate(() => getActiveBook().lastStationUpdate);
+  await writer.evaluate(() => {
+    const book = getActiveBook();
+    book.pages[0].chunks.push({ id: 'late', text: 'fresh words', timestamp: new Date(Date.now() + 60000).toISOString() });
+    book.pages[0].updatedAt++;
+  });
+  assert.equal(await writer.evaluate(() => getUnpushedCommitCount(getActiveBook())), 1);
+  const openUpdate = () => writer.evaluate(() => document.getElementById('btn-update-station').click());
+
+  // Cancel pushes nothing: the Station copy and lastStationUpdate stay put.
+  const stationBefore = (await stationRef.get()).data();
+  await openUpdate();
+  await dlg.waitFor({ state: 'visible' });
+  assert.equal(await message.textContent(), 'Push 1 new commit to the public Station?');
+  await writer.locator('[data-testid="dialog-cancel"]').click();
+  await dlg.waitFor({ state: 'hidden' });
+  assert.equal(await writer.evaluate(() => getActiveBook().lastStationUpdate), lastUpdate);
+  assert.deepEqual((await stationRef.get()).data(), stationBefore);
+
+  // Confirm pushes the new commit to the Station.
+  await openUpdate();
+  await dlg.waitFor({ state: 'visible' });
+  await writer.locator('[data-testid="dialog-confirm"]').click();
+  await dlg.waitFor({ state: 'hidden' });
+  await writer.waitForFunction(prev => getActiveBook().lastStationUpdate > prev, lastUpdate);
+  const pushedPage = await stationRef.collection('pages').doc('p0').get();
+  assert(pushedPage.data().chunks.some(c => c.text === 'fresh words'));
+  console.log('PASS dialogs update-station: cancel pushes nothing, confirm pushes the commit');
+
+  // Restore over the existing local book: cancel, merge, replace, and
+  // Enter (which must merge, never replace).
+  const localChunks = () => writer.evaluate(() => {
+    const book = state.books.find(b => b.id === 'main');
+    return book.pages.map(p => p.chunks.map(c => c.text));
+  });
+  const stationData = pages => ({ title: 'Test main', stationName: '', isLive: false, pages });
+  const restore = data => writer.evaluate(d => { window.pendingRestore = restoreBookFromStation('main', d); }, data);
+  const v1 = stationData([
+    { pageId: 'p0', number: 1, chunks: [
+      { text: 'two words', timestamp: '2026-12-01T12:30:00.000Z' },
+      { text: 'merged extra', timestamp: '2026-12-03T12:30:00.000Z' }
+    ] },
+    { pageId: 'p1', number: 2, chunks: [{ text: 'second page text', timestamp: '2026-12-03T12:30:00.000Z' }] }
+  ]);
+
+  // Cancel changes nothing.
+  const localBefore = await localChunks();
+  assert.deepEqual(localBefore, [['two words', 'fresh words']]);
+  await restore(v1);
+  await dlg.waitFor({ state: 'visible' });
+  assert.match(await message.textContent(), /A book with title "Test main" already exists locally\./);
+  await writer.locator('[data-testid="dialog-cancel"]').click();
+  await dlg.waitFor({ state: 'hidden' });
+  await writer.evaluate(() => window.pendingRestore);
+  assert.deepEqual(await localChunks(), localBefore);
+
+  // Merge appends the missing chunk and page, keeps local-only text, and
+  // does not push anything to the Station.
+  const stationBeforeMerge = (await stationRef.get()).data();
+  await restore(v1);
+  await dlg.waitFor({ state: 'visible' });
+  await writer.locator('[data-testid="dialog-merge"]').click();
+  await dlg.waitFor({ state: 'hidden' });
+  await writer.evaluate(() => window.pendingRestore);
+  assert.deepEqual(await localChunks(), [['two words', 'fresh words', 'merged extra'], ['second page text']]);
+  assert.deepEqual((await stationRef.get()).data(), stationBeforeMerge);
+
+  // Replace overwrites the local book with the Station copy.
+  await restore(stationData([
+    { pageId: 'p0', number: 1, chunks: [{ text: 'replacement text', timestamp: '2026-12-04T12:30:00.000Z' }] }
+  ]));
+  await dlg.waitFor({ state: 'visible' });
+  await writer.locator('[data-testid="dialog-replace"]').click();
+  await dlg.waitFor({ state: 'hidden' });
+  await writer.evaluate(() => window.pendingRestore);
+  assert.deepEqual(await localChunks(), [['replacement text']]);
+
+  // Enter merges, never replaces: Merge is the focused button, and the
+  // Station copy omits the local-only chunk, so a replace would drop it.
+  await restore(stationData([
+    { pageId: 'p0', number: 1, chunks: [{ text: 'enter merged', timestamp: '2026-12-05T12:30:00.000Z' }] }
+  ]));
+  await dlg.waitFor({ state: 'visible' });
+  assert.equal(await writer.evaluate(() => document.activeElement?.dataset.testid), 'dialog-merge');
+  await writer.keyboard.press('Enter');
+  await dlg.waitFor({ state: 'hidden' });
+  await writer.evaluate(() => window.pendingRestore);
+  assert.deepEqual(await localChunks(), [['replacement text', 'enter merged']]);
+  await writer.close();
+  console.log('PASS dialogs restore: cancel changes nothing, merge appends without pushing, replace overwrites, Enter merges');
+}
+
 async function main() {
   env = await initializeTestEnvironment({
     projectId, firestore: { host, port, rules: fs.readFileSync('firestore.rules', 'utf8') }
@@ -998,7 +1168,7 @@ async function main() {
   const tests = [
     rules, large, migration, deletion, backups, guards, recovery, stationAdmin,
     stationPagehide, stationEmpty, idbRecovery, stationLegacyRecovery, stationPageRecovery,
-    localAhead, stationRace
+    localAhead, stationRace, dialogs
   ];
   for (const test of tests) {
     if (process.argv.length === 2 || process.argv.includes(test.name)) await test();

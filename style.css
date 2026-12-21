@@ -1737,6 +1737,74 @@ body.theme-dark .station-unread-divider::after {
   color: var(--accent-light);
 }
 
+/* ─── IN-APP DIALOG ─────────────────────────────────────────── */
+/* Above the standard modal layer (250) so it can open over other modals,
+   e.g. the Restore choice over the Safety Archive modal. */
+.inapp-dialog-backdrop {
+  z-index: 260;
+}
+
+.inapp-dialog-message {
+  font-size: 13px;
+  color: #eeeeee;
+  font-family: 'Inter', sans-serif;
+  line-height: 1.5;
+  margin-bottom: 14px;
+  white-space: pre-line;
+}
+
+.inapp-dialog-detail {
+  margin-bottom: 14px;
+}
+
+.inapp-dialog-input {
+  width: 100%;
+  padding: 9px 10px;
+  background: #141414;
+  border: 1px solid #333333;
+  border-radius: 4px;
+  color: #ffffff;
+  font: 12px 'Inter', sans-serif;
+  margin-bottom: 14px;
+}
+
+.inapp-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inapp-dialog-btn {
+  background: #252525;
+  border: 1px solid #444444;
+  border-radius: 4px;
+  color: #eeeeee;
+  cursor: pointer;
+  font: 11px 'Inter', sans-serif;
+  padding: 7px 12px;
+}
+
+.inapp-dialog-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent-light);
+}
+
+.inapp-dialog-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.inapp-dialog-btn-primary {
+  border-color: var(--accent);
+  color: var(--accent-light);
+}
+
+.inapp-dialog-btn-danger:hover {
+  border-color: #b3402f;
+  color: #ff9a8a;
+}
+
 /* ─── MAIN WRITING SURFACE ─────────────────────────────────── */
 #writing-surface {
   position: fixed;

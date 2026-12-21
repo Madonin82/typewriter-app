@@ -624,6 +624,21 @@
     </div>
   </div>
 
+  <!-- ── IN-APP DIALOG (shared prompt / confirm / restore choice) ── -->
+  <div id="inapp-dialog" class="modal-backdrop inapp-dialog-backdrop hidden" data-testid="inapp-dialog">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="inapp-dialog-message">
+      <p id="inapp-dialog-message" class="inapp-dialog-message" data-testid="dialog-message"></p>
+      <p id="inapp-dialog-detail" class="modal-desc inapp-dialog-detail hidden" data-testid="dialog-detail"></p>
+      <input id="inapp-dialog-input" class="inapp-dialog-input hidden" data-testid="dialog-input" type="text" autocomplete="off" aria-label="Dialog input">
+      <div class="inapp-dialog-actions">
+        <button id="inapp-dialog-merge" type="button" class="inapp-dialog-btn inapp-dialog-btn-primary hidden" data-testid="dialog-merge">Merge</button>
+        <button id="inapp-dialog-replace" type="button" class="inapp-dialog-btn inapp-dialog-btn-danger hidden" data-testid="dialog-replace">Replace</button>
+        <button id="inapp-dialog-confirm" type="button" class="inapp-dialog-btn inapp-dialog-btn-primary" data-testid="dialog-confirm">OK</button>
+        <button id="inapp-dialog-cancel" type="button" class="inapp-dialog-btn" data-testid="dialog-cancel">Cancel</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ── SAVE TO DEVICE MODAL DIALOG ── -->
   <div id="save-device-modal" class="modal-backdrop hidden">
     <div class="modal-card">
